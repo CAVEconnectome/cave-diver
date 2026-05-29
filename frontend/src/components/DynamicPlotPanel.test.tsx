@@ -68,10 +68,10 @@ describe("predictChartKind — two axes", () => {
     expect(kind({ x: "cell_type", y: "net_size" }, false, true)).toBe("stripplot");
   });
 
-  it("numeric x + categorical y → scatter (the reverse is not a stripplot)", () => {
-    // Mirrors the backend: stripplot is strictly (non-numeric x AND numeric
-    // y); the reverse falls through to scatter.
-    expect(kind({ x: "net_size", y: "cell_type" }, true, false)).toBe("scatter");
+  it("numeric x + categorical y → stripplot (horizontal, drawn by the backend)", () => {
+    // Mirrors the backend: stripplot fires whenever exactly one axis is
+    // numeric. numeric-x/categorical-y is the horizontal orientation.
+    expect(kind({ x: "net_size", y: "cell_type" }, true, false)).toBe("stripplot");
   });
 
   it("both categorical → scatter", () => {

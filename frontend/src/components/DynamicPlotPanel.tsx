@@ -149,7 +149,10 @@ export function predictChartKind(
   const hasY = !!bindings.y;
   const hasWeight = !!bindings.weight;
   if (hasX && hasY) {
-    return !xIsNumeric && yIsNumeric ? "stripplot" : "scatter";
+    // Exactly one numeric axis → stripplot (backend orients it: categorical-x
+    // vertical, categorical-y horizontal). Both numeric or both categorical
+    // → scatter.
+    return xIsNumeric !== yIsNumeric ? "stripplot" : "scatter";
   }
   if (hasX && !hasY) {
     return !xIsNumeric || hasWeight ? "bar" : "histogram";

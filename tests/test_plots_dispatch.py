@@ -120,7 +120,25 @@ def test_both_numeric_is_scatter(df):
 
 def test_categorical_x_numeric_y_is_stripplot(df):
     # stripplot is built on go.Box with a transparent box.
-    assert _first_trace(_resolve(df, {"x": "cell_type", "y": "net_size"}))["type"] == "box"
+    trace = _first_trace(_resolve(df, {"x": "cell_type", "y": "net_size"}))
+    assert trace["type"] == "box"
+    # vertical strip: categories along x, no horizontal orientation flag.
+    assert trace.get("orientation") in (None, "v")
+
+
+def test_numeric_x_categorical_y_is_horizontal_stripplot(df):
+    # #4: exactly-one-numeric-axis is the stripplot signature in *either*
+    # order. numeric-x/categorical-y draws horizontally (categories on y).
+    trace = _first_trace(_resolve(df, {"x": "net_size", "y": "cell_type"}))
+    assert trace["type"] == "box"
+    assert trace["orientation"] == "h"
+
+
+def test_both_categorical_is_scatter(df):
+    # Two categorical axes → scatter, not stripplot (stripplot needs a
+    # numeric magnitude axis to spread points along).
+    trace = _first_trace(_resolve(df, {"x": "cell_type", "y": "cell_type"}))
+    assert trace["type"] == "scatter"
 
 
 # ----- count-axis labeling ----------------------------------------------------
