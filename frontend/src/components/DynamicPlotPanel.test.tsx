@@ -74,8 +74,8 @@ describe("predictChartKind — two axes", () => {
     expect(kind({ x: "net_size", y: "cell_type" }, true, false)).toBe("stripplot");
   });
 
-  it("both categorical → scatter", () => {
-    expect(kind({ x: "cell_type", y: "region" }, false, false)).toBe("scatter");
+  it("both categorical → heatmap (count / weight-sum crosstab)", () => {
+    expect(kind({ x: "cell_type", y: "region" }, false, false)).toBe("heatmap");
   });
 
   it("weight is ignored when both axes are bound", () => {

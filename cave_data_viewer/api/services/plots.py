@@ -309,7 +309,7 @@ class PlotSpec(BaseModel):
 
     name: str
     description: str = ""
-    kind: Literal["bar", "histogram", "scatter", "stripplot"]
+    kind: Literal["bar", "histogram", "scatter", "stripplot", "heatmap"]
     data_query: DataQuery
     x: str | None = None       # column name on the source frame
     y: str | None = None       # column name; bar implies count if omitted
@@ -329,6 +329,9 @@ class PlotSpec(BaseModel):
     # rather than silently-missing buckets. None when x is intrinsic /
     # numeric / synthetic — fall back to observed-only ordering.
     x_universe: list | None = Field(default=None, exclude=True)
+    # Same as `x_universe`, for the `y` axis. Only the heatmap (cat × cat) has
+    # two categorical axes to complete; bar / stripplot leave this None.
+    y_universe: list | None = Field(default=None, exclude=True)
 
 
 # ----- loader -----------------------------------------------------------------
@@ -1097,11 +1100,105 @@ def _build_stripplot(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
     return fig
 
 
+# Sequential, light-at-zero colorscale for the count/weight heatmap. Viridis
+# (used for numeric *hue*) maps zero to dark purple, which would make empty
+# crosstab cells read as "some middling value" — wrong signal for a mostly-
+# sparse cell-type × cell-type grid. A white→blue ramp keeps zero ≈ blank.
+_HEATMAP_COLORSCALE = "Blues"
+
+
+def _fmt_cell(v: float) -> str:
+    """Compact in-cell label for a heatmap value. Counts / synapse sums can be
+    large, so abbreviate with k / M to keep the text inside the cell."""
+    v = float(v)
+    if abs(v) >= 1_000_000:
+        return f"{v / 1e6:.1f}M"
+    if abs(v) >= 1_000:
+        return f"{v / 1e3:.1f}k"
+    if v == int(v):
+        return str(int(v))
+    return f"{v:.1f}"
+
+
+def _build_heatmap(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
+    """Categorical-x by categorical-y rendered as a 2D-histogram heatmap.
+
+    Each cell is the count of rows in that (x, y) bucket, or — when `weight`
+    is bound — the sum of the weight column over the bucket (e.g. total
+    synapses per cell-type × cell-type pair rather than partner count). Both
+    axes are categorical, so they reuse the same order + completeness logic as
+    the bar / stripplot: every universe category gets a row/column, with empty
+    pairs shown as explicit zeros rather than silently dropped — so the grid is
+    comparable across neurons. Null buckets sort to the end on each axis.
+    """
+    if spec.x is None or spec.y is None:
+        raise ValueError("heatmap requires both `x` and `y`")
+
+    x_str = data[spec.x].fillna(NULL_LABEL).astype(str)
+    y_str = data[spec.y].fillna(NULL_LABEL).astype(str)
+    use_weight = bool(spec.weight) and spec.weight in data.columns
+
+    frame = pd.DataFrame({"_x": x_str.values, "_y": y_str.values})
+    if use_weight:
+        frame["_v"] = pd.to_numeric(data[spec.weight], errors="coerce").fillna(0).values
+        magnitude = _format_label(spec.weight)
+    else:
+        frame["_v"] = 1
+        magnitude = "count"
+    pivot = frame.pivot_table(index="_y", columns="_x", values="_v", aggfunc="sum", fill_value=0)
+
+    # Order + completeness on both axes, via the shared categorical ordering.
+    x_order = _categorical_x_order(x_str, spec.x_universe)
+    y_order = _categorical_x_order(y_str, spec.y_universe)
+    pivot = pivot.reindex(index=y_order, columns=x_order, fill_value=0)
+
+    zvals = pivot.values
+    zmax = float(zvals.max()) if zvals.size else 0.0
+
+    fig = go.Figure(go.Heatmap(
+        x=x_order,
+        y=y_order,
+        z=zvals,
+        zmin=0,
+        colorscale=_HEATMAP_COLORSCALE,
+        colorbar={"title": magnitude},
+        xgap=1,
+        ygap=1,
+        # Values are printed in-cell (below); a tooltip would just occlude the
+        # grid it's hovering over, so suppress it entirely.
+        hoverinfo="skip",
+    ))
+
+    # In-cell value labels instead of tooltips. Zeros are left blank — the
+    # light cell already reads as empty, and labeling every empty pair on the
+    # universe-complete grid would bury the real values under a wall of "0"s.
+    # Text flips to white on the darker high-value cells (> half the max) so it
+    # stays legible against the top of the Blues ramp.
+    annotations = []
+    for i, yv in enumerate(y_order):
+        for j, xv in enumerate(x_order):
+            v = zvals[i][j]
+            if v == 0:
+                continue
+            annotations.append(dict(
+                x=xv, y=yv, xref="x", yref="y",
+                text=_fmt_cell(v), showarrow=False,
+                font={"size": 10, "color": "white" if v > 0.5 * zmax else "#1a1a1a"},
+            ))
+    fig.update_layout(annotations=annotations)
+
+    # Pin both categorical axes so the grid order is stable across neurons.
+    fig.update_xaxes(categoryorder="array", categoryarray=x_order)
+    fig.update_yaxes(categoryorder="array", categoryarray=y_order)
+    return fig
+
+
 _BUILDERS = {
     "bar": _build_bar,
     "histogram": _build_histogram,
     "scatter": _build_scatter,
     "stripplot": _build_stripplot,
+    "heatmap": _build_heatmap,
 }
 
 
@@ -1869,7 +1966,9 @@ def resolve_plot(
     #     per category bucket; same axis ordering as bar so views align).
     #     Categorical-x/numeric-y is vertical; numeric-x/categorical-y is
     #     horizontal — the builder orients off whichever axis is numeric.
-    #   - x AND y, both numeric (or both categorical) → scatter
+    #   - x AND y, both numeric → scatter
+    #   - x AND y, both categorical → heatmap (2D-histogram crosstab; cell =
+    #     row count, or weight-sum when weight is bound)
     #   - x only, x non-numeric or weight bound → bar (vertical)
     #   - x only, x numeric, no weight → histogram
     #   - y only, y non-numeric or weight bound → bar (horizontal)
@@ -1893,8 +1992,14 @@ def resolve_plot(
             # within each bucket of the categorical axis. Categorical-x/
             # numeric-y draws vertical, numeric-x/categorical-y horizontal
             # (the builder picks orientation off the numeric axis). Both
-            # numeric or both categorical → scatter.
-            chosen = "stripplot" if (x_is_numeric != y_is_numeric) else "scatter"
+            # numeric → scatter; both categorical → heatmap (count / weight-sum
+            # crosstab).
+            if x_is_numeric != y_is_numeric:
+                chosen = "stripplot"
+            elif x_is_numeric:
+                chosen = "scatter"
+            else:
+                chosen = "heatmap"
         elif has_x and not has_y:
             chosen = "bar" if (not _is_numeric_col(spec.x) or has_weight) else "histogram"
         elif has_y and not has_x:
@@ -1936,31 +2041,43 @@ def resolve_plot(
     # which axis it physically sits on — the field name is historical. For a
     # two-axis stripplot the category axis is whichever side isn't numeric;
     # for everything else it's the single bound axis (x first, else y).
-    if spec.kind == "stripplot" and spec.x is not None and spec.y is not None:
-        cat_axis_col = spec.y if _is_numeric_col(spec.x) else spec.x
-    else:
-        cat_axis_col = spec.x if spec.x is not None else spec.y
-    x_universe = (
-        _column_universe(cat_axis_col) if spec.kind in ("bar", "stripplot") else None
-    )
-
-    # Universe-pinned color map. Hue wins when both the category axis and hue
-    # are categorical and traceable — that's the conventional plotly
-    # convention (hue drives color). Without hue, bar and stripplot fall back
-    # to coloring by the category bucket so cell-type colors stay consistent
-    # with a hue-driven plot of the same column elsewhere on the rail.
+    #
+    # The heatmap is the exception: *both* axes are categorical, so each gets
+    # its own universe (x_universe + y_universe) and there's no single category
+    # axis. Color there encodes magnitude via a colorscale, not a categorical
+    # color_map, so the color_map block below is skipped.
+    y_universe = None
     color_map = None
-    if hue_universe:
-        color_map = resolve_categorical_color_map(
-            universe=hue_universe,
-            observed=df[spec.hue].dropna().unique().tolist(),
+    if spec.kind == "heatmap":
+        x_universe = _column_universe(spec.x)
+        y_universe = _column_universe(spec.y)
+    else:
+        if spec.kind == "stripplot" and spec.x is not None and spec.y is not None:
+            cat_axis_col = spec.y if _is_numeric_col(spec.x) else spec.x
+        else:
+            cat_axis_col = spec.x if spec.x is not None else spec.y
+        x_universe = (
+            _column_universe(cat_axis_col) if spec.kind in ("bar", "stripplot") else None
         )
-    elif x_universe and not spec.hue and cat_axis_col in df.columns:
-        color_map = resolve_categorical_color_map(
-            universe=x_universe,
-            observed=df[cat_axis_col].dropna().unique().tolist(),
-        )
-    spec = spec.model_copy(update={"color_map": color_map, "x_universe": x_universe})
+
+        # Universe-pinned color map. Hue wins when both the category axis and
+        # hue are categorical and traceable — that's the conventional plotly
+        # convention (hue drives color). Without hue, bar and stripplot fall
+        # back to coloring by the category bucket so cell-type colors stay
+        # consistent with a hue-driven plot of the same column elsewhere.
+        if hue_universe:
+            color_map = resolve_categorical_color_map(
+                universe=hue_universe,
+                observed=df[spec.hue].dropna().unique().tolist(),
+            )
+        elif x_universe and not spec.hue and cat_axis_col in df.columns:
+            color_map = resolve_categorical_color_map(
+                universe=x_universe,
+                observed=df[cat_axis_col].dropna().unique().tolist(),
+            )
+    spec = spec.model_copy(update={
+        "color_map": color_map, "x_universe": x_universe, "y_universe": y_universe,
+    })
 
     # Bound axes that can't render → placeholder figure, not a red 422.
     # Two cases handled symmetrically:
@@ -2007,14 +2124,16 @@ def resolve_plot(
         col = getattr(spec, ch)
         if col and col not in df.columns:
             spec = spec.model_copy(update={ch: None})
-    # Histogram needs *something* to bin; scatter and stripplot need both
-    # axes; bar needs at least x.
+    # Histogram needs *something* to bin; scatter / stripplot / heatmap need
+    # both axes; bar needs at least x.
     if spec.kind == "histogram" and not (spec.x or spec.y):
         raise ValueError("histogram needs `x` or `y` bound.")
     if spec.kind == "scatter" and (spec.x is None or spec.y is None):
         raise ValueError("scatter plot requires both `x` and `y` bound.")
     if spec.kind == "stripplot" and (spec.x is None or spec.y is None):
         raise ValueError("stripplot requires both `x` and `y` bound.")
+    if spec.kind == "heatmap" and (spec.x is None or spec.y is None):
+        raise ValueError("heatmap requires both `x` and `y` bound.")
     if spec.kind == "bar" and not (spec.x or spec.y):
         raise ValueError("bar plot requires `x` or `y` bound.")
 

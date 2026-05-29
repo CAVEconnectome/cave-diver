@@ -134,11 +134,11 @@ def test_numeric_x_categorical_y_is_horizontal_stripplot(df):
     assert trace["orientation"] == "h"
 
 
-def test_both_categorical_is_scatter(df):
-    # Two categorical axes → scatter, not stripplot (stripplot needs a
-    # numeric magnitude axis to spread points along).
+def test_both_categorical_is_heatmap(df):
+    # #5: two categorical axes → heatmap (2D-histogram crosstab), not
+    # stripplot (which needs a numeric magnitude axis to spread points along).
     trace = _first_trace(_resolve(df, {"x": "cell_type", "y": "cell_type"}))
-    assert trace["type"] == "scatter"
+    assert trace["type"] == "heatmap"
 
 
 # ----- count-axis labeling ----------------------------------------------------
