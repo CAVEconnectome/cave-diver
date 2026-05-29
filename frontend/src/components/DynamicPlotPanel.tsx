@@ -136,7 +136,11 @@ function isCellPositionColumn(
 // (set by the backend's `_apply_auto_titles`), so the chip stays compact
 // instead of cramming the bindings into a long pill that overflows the
 // panel frame.
-function predictChartKind(
+//
+// Exported for `DynamicPlotPanel.test.tsx`, which locks this against the
+// backend's dispatch table (`tests/test_plots_dispatch.py`) so the chip
+// label never drifts from the chart the backend actually renders.
+export function predictChartKind(
   bindings: PlotBindings,
   xIsNumeric: boolean,
   yIsNumeric: boolean,
@@ -150,7 +154,11 @@ function predictChartKind(
   if (hasX && !hasY) {
     return !xIsNumeric || hasWeight ? "bar" : "histogram";
   }
-  if (hasY && !hasX) return "histogram";
+  // y-only mirrors x-only: a categorical (or weighted) y becomes a bar (drawn
+  // horizontally by the backend), a numeric y becomes a histogram.
+  if (hasY && !hasX) {
+    return !yIsNumeric || hasWeight ? "bar" : "histogram";
+  }
   return null;
 }
 
