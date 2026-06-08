@@ -1296,6 +1296,19 @@ export function FeatureExplorer() {
             inScopeCellIds={inScopeCellIds}
             selectedCellIds={effectiveSelection}
             scopeMode={scopeMode}
+            onPointClick={(cellId, mode) => {
+              // Single-cell counterpart to the lasso. Plain clicks never
+              // reach here (UniverseScatter's handleClick gates on Shift
+              // or Alt) so the gesture is conservative — hovering and
+              // poking around the canvas stays selection-safe. Reuses
+              // the same set-algebra helpers as the lasso so the two
+              // gestures behave like one selection tool with two shapes.
+              if (mode === "add") {
+                unionIntoSelection([cellId]);
+              } else {
+                subtractFromSelection([cellId]);
+              }
+            }}
             onLassoSelect={(polygonIds, mode) => {
               // Modifier semantics, Photoshop/Figma/Finder-style:
               //   replace (no modifier) — drop the in-scope portion of

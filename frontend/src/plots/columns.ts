@@ -5,10 +5,12 @@
  *   - `vizColumns.ts::classifyColumn` (returned "bar" | "histogram" | "exclude")
  *   - `tableColumns.ts::inferKind`   (returned "string" | "category" | "number")
  *
- * The new vocabulary matches the three-tier hue rule (≤12 / 13–30 / >30):
+ * The new vocabulary matches the three-tier hue rule (≤10 / 11–30 / >30),
+ * tracking `PALETTE_MAX_CARDINALITY` / `CATEGORICAL_MAX_CARDINALITY` below
+ * (10 / 30) — kept at 10 to align with `--cat-1..--cat-10` and tab10:
  *
- *   - "categorical-palette":     ≤12 distinct, non-numeric → palette colors
- *   - "categorical-greyscale":   13–30 distinct, non-numeric → greyscale ramp
+ *   - "categorical-palette":     ≤10 distinct, non-numeric → palette colors
+ *   - "categorical-greyscale":   11–30 distinct, non-numeric → greyscale ramp
  *   - "discrete-numeric":        ≤30 distinct, all numeric → bar / category
  *   - "continuous-numeric":      >30 distinct, all numeric → histogram / scale
  *   - "string":                  >30 distinct, non-numeric → free-text search,

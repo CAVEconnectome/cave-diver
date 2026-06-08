@@ -408,6 +408,7 @@ export function ChannelPicker({
               bound={colorBound}
               min={lo}
               max={hi}
+              clearAtBound
               formatValue={formatNumericTick}
               center={effectiveCenter}
               centerLabel="center"
@@ -461,6 +462,7 @@ export function ChannelPicker({
             bound={sizeBound}
             min={lo}
             max={hi}
+            clearAtBound
             formatValue={formatNumericTick}
             onChange={(next) =>
               onChange({
@@ -486,9 +488,12 @@ export function ChannelPicker({
         step={0.25}
         formatValue={(v) => `${v.toFixed(2)} px`}
         onChange={(next) =>
+          // px size always carries a concrete value — this slider never
+          // sets `clearAtBound`, so `null` can't arrive; `!= null`
+          // narrows to `number` for the non-nullable sizeMin/MaxPx keys.
           onChange({
-            ...(next.min !== undefined ? { sizeMinPx: next.min } : {}),
-            ...(next.max !== undefined ? { sizeMaxPx: next.max } : {}),
+            ...(next.min != null ? { sizeMinPx: next.min } : {}),
+            ...(next.max != null ? { sizeMaxPx: next.max } : {}),
           })
         }
       />

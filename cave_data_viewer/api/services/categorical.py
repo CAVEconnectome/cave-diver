@@ -57,6 +57,14 @@ CATEGORICAL_PALETTE = TAB10 + TAB20_LIGHT
 NULL_COLOR = "#dcdcdc"
 NULL_LABEL = "(none)"
 
+# Reserved for the collapsed `(other)` bucket — the catch-all a categorical
+# channel folds into once its distinct-value count blows past a render budget
+# (see `_collapse_categorical` in plots.py). A muted blue-slate so it reads as
+# "a real, aggregated bucket" rather than "missing" (NULL_COLOR's light grey)
+# or one of the neutral greys inside TAB10 (`#7f7f7f`) / TAB20 (`#c7c7c7`).
+OTHER_COLOR = "#9aa0a6"
+OTHER_LABEL = "(other)"
+
 
 # --- universe lookup ---------------------------------------------------------
 
@@ -160,6 +168,38 @@ def resolve_categorical_color_map(
         key = NULL_LABEL if v is None else str(v)
         out.setdefault(key, NULL_COLOR)
 
+    return out
+
+
+def rank_ordered_color_map(displayed: list) -> dict:
+    """Map an already-ranked, already-budget-trimmed list of category labels
+    to the most visually-separated colors available.
+
+    Used in the *collapsed* regime — when a categorical channel had more
+    distinct values than its render budget, so only the top-N survive as
+    discrete slots and the rest fold into `(other)`. Here cross-plot color
+    stability is already lost (a value can be a distinct slot on one neuron
+    and inside `(other)` on another), so we optimize purely for contrast:
+    assign tab10 / tab20 by display rank rather than by the value's position
+    in a fixed universe. Past 20 survivors we fall through to HSL rotation,
+    but in practice the budget is ≤ ~24 and well-separated throughout.
+
+    `(other)` → `OTHER_COLOR`, null → `NULL_COLOR`; both are pinned outside
+    the palette so a real category never collides with them. Callers pass
+    `displayed` *without* the synthetic buckets — they're added here.
+    """
+    out: dict = {}
+    n_palette = len(CATEGORICAL_PALETTE)
+    overflow_count = max(0, len(displayed) - n_palette)
+    overflow = _categorical_palette(overflow_count) if overflow_count else []
+    for i, value in enumerate(displayed):
+        label = NULL_LABEL if value is None else str(value)
+        out[label] = (
+            CATEGORICAL_PALETTE[i] if i < n_palette else overflow[i - n_palette]
+        )
+    out[OTHER_LABEL] = OTHER_COLOR
+    out[NULL_LABEL] = NULL_COLOR
+    out[None] = NULL_COLOR
     return out
 
 

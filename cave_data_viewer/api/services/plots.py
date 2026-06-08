@@ -26,9 +26,12 @@ logger = logging.getLogger(__name__)
 from .categorical import (
     NULL_COLOR,
     NULL_LABEL,
+    OTHER_COLOR,
+    OTHER_LABEL,
     categorical_palette as _categorical_palette,
     get_unique_values,
     greyscale_ramp as _greyscale_ramp,
+    rank_ordered_color_map,
     resolve_categorical_color_map,
 )
 from .neuron import NeuronQuery
@@ -306,7 +309,7 @@ class PlotSpec(BaseModel):
 
     name: str
     description: str = ""
-    kind: Literal["bar", "histogram", "scatter", "stripplot"]
+    kind: Literal["bar", "histogram", "scatter", "stripplot", "heatmap"]
     data_query: DataQuery
     x: str | None = None       # column name on the source frame
     y: str | None = None       # column name; bar implies count if omitted
@@ -326,6 +329,9 @@ class PlotSpec(BaseModel):
     # rather than silently-missing buckets. None when x is intrinsic /
     # numeric / synthetic — fall back to observed-only ordering.
     x_universe: list | None = Field(default=None, exclude=True)
+    # Same as `x_universe`, for the `y` axis. Only the heatmap (cat × cat) has
+    # two categorical axes to complete; bar / stripplot leave this None.
+    y_universe: list | None = Field(default=None, exclude=True)
 
 
 # ----- loader -----------------------------------------------------------------
@@ -407,16 +413,20 @@ def _apply_auto_titles(fig: go.Figure, spec: PlotSpec) -> None:
     updates: dict = {}
     if not current_x and spec.x:
         updates["xaxis_title"] = _format_label(spec.x)
-    if not current_y:
-        if spec.y:
-            updates["yaxis_title"] = _format_label(spec.y)
-        elif spec.kind == "bar":
-            # Implicit-count or weight-sum bars — name the y-axis after
-            # what the bars are summing so the user reads "n_syn_in" or
-            # "count" directly off the chart.
-            updates["yaxis_title"] = _format_label(spec.weight) or "count"
-        elif spec.kind == "histogram":
-            updates["yaxis_title"] = "count"
+    if not current_y and spec.y:
+        updates["yaxis_title"] = _format_label(spec.y)
+
+    # Magnitude axis for single-axis bar / histogram. The bound axis carries
+    # the variable; the *opposite* axis carries the count (or weight-sum).
+    # x-only → magnitude on y (vertical bar / histogram); y-only → magnitude
+    # on x (horizontal bar / y-axis histogram). Named after what's being
+    # summed so the user reads "n_syn_in" or "count" directly off the chart.
+    if spec.kind in ("bar", "histogram") and bool(spec.x) != bool(spec.y):
+        magnitude = (_format_label(spec.weight) or "count") if spec.kind == "bar" else "count"
+        if spec.x and not spec.y and not current_y:
+            updates["yaxis_title"] = magnitude
+        elif spec.y and not spec.x and not current_x:
+            updates["xaxis_title"] = magnitude
     if updates:
         fig.update_layout(**updates)
 
@@ -468,51 +478,120 @@ def _customdata(data: pd.DataFrame) -> list[str] | None:
     return data["root_id"].astype(str).tolist()
 
 
-def _build_bar(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
-    if spec.x is None:
-        raise ValueError("bar plot requires `x`")
-    hue = _resolve_hue(spec)
+# --- shared category-axis helpers (bar + stripplot) -----------------------
+#
+# Both builders put a categorical axis on x (vertical) or y (horizontal) and
+# must agree on orientation, ordering, and *completeness* — otherwise a bar and
+# a stripplot of the same cell-type column drift apart (different empty buckets,
+# different orientation). Keeping these as one shared set is the contract.
 
-    # Explicit-y path takes whatever the dataframe says; weight is a no-op
-    # here because the user already chose what the bars should add up to.
-    if spec.y is not None:
+
+def _orient_axes(cat_values, val_values, *, horizontal: bool) -> dict:
+    """Map (category, value) onto plotly x/y for go.Bar / go.Box. Horizontal
+    swaps the axes and flags `orientation='h'`, so the categorical axis lands on
+    the same physical axis (y) in both the bar and the strip."""
+    if horizontal:
+        return {"x": val_values, "y": cat_values, "orientation": "h"}
+    return {"x": cat_values, "y": val_values}
+
+
+def _pin_category_axis(
+    fig: go.Figure, categoryarray: list[str] | None, *, horizontal: bool
+) -> None:
+    """Pin the category axis to `categoryarray` so plotly honors our explicit
+    order even when individual traces contribute only a subset of categories
+    (the typical hue-split case)."""
+    if not categoryarray:
+        return
+    if horizontal:
+        fig.update_yaxes(categoryorder="array", categoryarray=categoryarray)
+    else:
+        fig.update_xaxes(categoryorder="array", categoryarray=categoryarray)
+
+
+def _force_category_slots(
+    fig: go.Figure, categoryarray: list[str] | None, *, horizontal: bool, fill: float
+) -> None:
+    """Render *every* category in `categoryarray`, including ones with no trace
+    data. `categoryorder='array'` only orders categories that already appear in
+    some trace — it won't conjure an empty universe category (a cell type this
+    neuron has zero partners in). The bar surfaces those for free via its
+    zero-fill reindex; a stripplot has no aggregation to reindex, so it
+    registers the full set with an invisible one-point-per-category spacer
+    sitting at an in-range `fill` value (so the axis range is untouched). This
+    is what keeps the strip's empty buckets matching the bar's."""
+    if not categoryarray:
+        return
+    fills = [fill] * len(categoryarray)
+    coords = (
+        {"x": fills, "y": list(categoryarray)}
+        if horizontal
+        else {"x": list(categoryarray), "y": fills}
+    )
+    fig.add_trace(go.Scatter(
+        mode="markers",
+        marker={"opacity": 0, "size": 0, "color": "rgba(0,0,0,0)"},
+        showlegend=False,
+        hoverinfo="skip",
+        **coords,
+    ))
+
+
+def _build_bar(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
+    if spec.x is None and spec.y is None:
+        raise ValueError("bar plot requires `x` or `y`")
+
+    # Explicit-both-axes path takes whatever the dataframe says; weight is a
+    # no-op here because the user already chose what the bars should add up to.
+    if spec.x is not None and spec.y is not None:
         fig = go.Figure([go.Bar(
             x=data[spec.x], y=data[spec.y],
             customdata=_customdata(data), showlegend=False,
         )])
         return fig
 
-    # Implicit-aggregation path. Weight column (when set) replaces the
-    # row-count: `groupby(...)[weight].sum()` instead of `.size()`. Lets the
-    # user plot "synapses by cell type" by binding `x=cell_type, weight=n_syn_in`
-    # rather than the default "partners per cell type".
+    # Single-axis implicit-aggregation path. The bound axis is the *category*
+    # axis; the count / weight-sum lands on the opposite axis. x-only → the
+    # classic vertical bar (categories along x); y-only → a horizontal bar
+    # (categories along y, count along x), symmetric with the y-only
+    # histogram so "bind to y" consistently means "variable on y, magnitude
+    # on x" whether the variable is categorical or numeric.
+    cat_axis = "x" if spec.x is not None else "y"
+    cat_col = spec.x if cat_axis == "x" else spec.y
+    horizontal = cat_axis == "y"
+    hue = _resolve_hue(spec)
+
+    # Weight column (when set) replaces the row-count: `groupby(...)[weight].sum()`
+    # instead of `.size()`. Lets the user plot "synapses by cell type" by
+    # binding `x=cell_type, weight=n_syn_in` rather than the default
+    # "partners per cell type".
     use_weight = bool(spec.weight) and spec.weight in data.columns
-    group_cols = [spec.x] + ([hue] if hue else [])
+    group_cols = [cat_col] + ([hue] if hue else [])
     if use_weight:
-        # `dropna=False` on groupby so null x/hue still produces a bar; the
-        # weight `.sum()` of an all-null bin is 0 (pandas skips NaN in sum).
+        # `dropna=False` on groupby so null category/hue still produces a bar;
+        # the weight `.sum()` of an all-null bin is 0 (pandas skips NaN in sum).
         agg = (
             data.groupby(group_cols, dropna=False)[spec.weight]
                 .sum()
                 .reset_index(name=spec.weight)
         )
-        y_col = spec.weight
+        val_col = spec.weight
     else:
         agg = data.groupby(group_cols, dropna=False).size().reset_index(name="count")
-        y_col = "count"
+        val_col = "count"
 
-    agg[spec.x] = agg[spec.x].fillna(NULL_LABEL).astype(str)
+    agg[cat_col] = agg[cat_col].fillna(NULL_LABEL).astype(str)
 
-    # X-axis ordering. Categorical x goes case-folded alphabetical with the
-    # null bucket pinned to the end — so "BC" sits in the same x-position
-    # whether the user is looking at neuron A or neuron B, which is the
-    # whole point of having shareable per-neuron plots: visual comparison
-    # across views relies on stable axis layout. Numeric x keeps the
+    # Category-axis ordering. A categorical axis goes case-folded alphabetical
+    # with the null bucket pinned to the end — so "BC" sits in the same slot
+    # whether the user is looking at neuron A or neuron B, which is the whole
+    # point of having shareable per-neuron plots: visual comparison across
+    # views relies on stable axis layout. A numeric category axis keeps the
     # legacy "tallest bars first" sort (useful for a top-N read on a
     # discrete-numeric axis like num_soma).
-    x_is_categorical = not pd.api.types.is_numeric_dtype(data[spec.x])
-    x_categoryarray: list[str] | None = (
-        _categorical_x_order(agg[spec.x], spec.x_universe) if x_is_categorical else None
+    cat_is_categorical = not pd.api.types.is_numeric_dtype(data[cat_col])
+    categoryarray: list[str] | None = (
+        _categorical_x_order(agg[cat_col], spec.x_universe) if cat_is_categorical else None
     )
 
     if hue:
@@ -527,21 +606,20 @@ def _build_bar(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
             marker = None
             if spec.color_map is not None:
                 marker = {"color": spec.color_map.get(label, NULL_COLOR)}
-            fig.add_trace(go.Bar(x=sub[spec.x], y=sub[y_col], name=label, marker=marker))
+            fig.add_trace(go.Bar(
+                name=label, marker=marker,
+                **_orient_axes(sub[cat_col], sub[val_col], horizontal=horizontal),
+            ))
         fig.update_layout(barmode="stack")
-        if x_categoryarray is not None:
-            # categoryorder=array forces plotly to honor our explicit ordering
-            # even when individual traces only contribute a subset of the x
-            # values (the typical hue-split case).
-            fig.update_xaxes(categoryorder="array", categoryarray=x_categoryarray)
+        _pin_category_axis(fig, categoryarray, horizontal=horizontal)
         return fig
 
-    # No hue: one trace. Sort by alphabetical x for categorical, otherwise
-    # legacy y-descending. Per-bar colors still come from `color_map` when
+    # No hue: one trace. Sort alphabetically for a categorical axis, otherwise
+    # legacy value-descending. Per-bar colors still come from `color_map` when
     # the resolver populated one — keeps cell-type colors consistent even
     # without a hue binding.
-    if x_categoryarray is not None:
-        # `reindex` orders the bars to match `x_categoryarray`. When
+    if categoryarray is not None:
+        # `reindex` orders the bars to match `categoryarray`. When
         # `spec.x_universe` is set, the array also contains universe-only
         # values (cell types not present in this neuron's data). Filling
         # those missing rows with **explicit zeros** is the whole point of
@@ -549,26 +627,54 @@ def _build_bar(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
         # partners" rather than "PV is missing from the chart". Hover shows
         # "0", which is the correct signal.
         agg = (
-            agg.set_index(spec.x)
-               .reindex(x_categoryarray)
+            agg.set_index(cat_col)
+               .reindex(categoryarray)
                .reset_index()
         )
-        agg[y_col] = agg[y_col].fillna(0)
+        agg[val_col] = agg[val_col].fillna(0)
     else:
-        agg = agg.sort_values(y_col, ascending=False)
+        agg = agg.sort_values(val_col, ascending=False)
     # `showlegend=False` on the single-trace path so plotly doesn't render a
     # legend with an auto-named "trace 0" entry — there's no hue split to
     # disambiguate, the bar speaks for itself. Multi-trace branches above
     # keep the legend (each trace is a hue value).
-    bar_kwargs: dict = {"x": agg[spec.x], "y": agg[y_col], "showlegend": False}
+    bar_kwargs: dict = {
+        "showlegend": False,
+        **_orient_axes(agg[cat_col], agg[val_col], horizontal=horizontal),
+    }
     if spec.color_map is not None:
         bar_kwargs["marker"] = {
-            "color": [spec.color_map.get(v, NULL_COLOR) for v in agg[spec.x]],
+            "color": [spec.color_map.get(v, NULL_COLOR) for v in agg[cat_col]],
         }
     fig = go.Figure([go.Bar(**bar_kwargs)])
-    if x_categoryarray is not None:
-        fig.update_xaxes(categoryorder="array", categoryarray=x_categoryarray)
+    _pin_category_axis(fig, categoryarray, horizontal=horizontal)
     return fig
+
+
+# Past this integer span (max − min) we stop forcing per-integer bins and let
+# plotly auto-bin. A num_soma (0–3) or small-count column reads best with one
+# bin per integer; a synapse-count column (0–500) would otherwise explode into
+# hundreds of one-wide bins, so it falls back to plotly's adaptive binning.
+_INTEGER_BIN_MAX_SPAN = 50
+
+
+def _integer_bins(series: pd.Series) -> dict | None:
+    """Plotly `xbins`/`ybins` dict for unit-width, integer-centered bins —
+    or None when integer binning doesn't apply.
+
+    Returns a binning only when every non-null value is a whole number (true
+    int dtype *or* floats like 2.0) and the span fits `_INTEGER_BIN_MAX_SPAN`.
+    `start = lo − 0.5` centers each integer in its own bin so a bar sits
+    *over* the value rather than straddling the gap between two integers (the
+    misleading default for discrete-numeric columns like num_soma).
+    """
+    vals = pd.to_numeric(series, errors="coerce").dropna()
+    if vals.empty or not bool((vals == vals.round()).all()):
+        return None
+    lo, hi = int(vals.min()), int(vals.max())
+    if hi - lo > _INTEGER_BIN_MAX_SPAN:
+        return None
+    return {"start": lo - 0.5, "end": hi + 0.5, "size": 1}
 
 
 def _build_histogram(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
@@ -576,27 +682,92 @@ def _build_histogram(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
     when only one of x/y is bound on a dynamic spec — this builder honors
     whichever side is set. `showlegend=False` because there's only one trace
     and plotly's default "trace 0" label adds no information.
+
+    Binning precedence: an explicit `spec.bins` (user override) wins; else
+    integer-valued small-span columns get per-integer bins (see
+    `_integer_bins`); else plotly auto-bins.
     """
     if spec.x is None and spec.y is None:
         raise ValueError("histogram requires `x` or `y`")
-    if spec.x is not None:
-        fig = go.Figure([go.Histogram(x=data[spec.x], nbinsx=spec.bins, showlegend=False)])
+    axis = "x" if spec.x is not None else "y"
+    col = spec.x if axis == "x" else spec.y
+    kwargs: dict = {axis: data[col], "showlegend": False}
+    if spec.bins:
+        kwargs[f"nbins{axis}"] = spec.bins
     else:
-        fig = go.Figure([go.Histogram(y=data[spec.y], nbinsy=spec.bins, showlegend=False)])
-    return fig
+        ibins = _integer_bins(data[col])
+        if ibins is not None:
+            kwargs[f"{axis}bins"] = ibins
+    return go.Figure([go.Histogram(**kwargs)])
 
 
 # --- scatter + hue rules --------------------------------------------------
 
-# Three-tier hue convention. Backend-side enforcement keeps the policy in one
-# place, and the resolver can return a clean 422 when the user binds a hue
-# column with too many distinct non-numeric values to be meaningfully colored.
-# `_HUE_PALETTE_MAX` is 10 to align with `frontend/src/styles.css`'s
-# `--cat-*` tokens (and matplotlib's tab10) so plotly's colorway and our
-# explicit-color path produce identical hexes for ≤10 distinct values.
-_HUE_PALETTE_MAX = 10         # ≤10 → split per category, distinct hues
-_HUE_GREYSCALE_MAX = 30       # 11–30 → split per category, greyscale ramp / HSL
+# Hue color convention, split by whether the hue column is numeric:
+#   - non-numeric: split per category. ≤budget distinct render as discrete
+#     slots; past the budget the long tail folds into a single `(other)`
+#     bucket (see `_collapse_categorical`) rather than erroring.
+#   - numeric: ≤30 distinct → greyscale ramp (preserves ordering); >30 →
+#     continuous Viridis colorscale. Numeric hue is never collapsed.
+# `_HUE_PALETTE_MAX` is 10 to align with `frontend/src/styles.css`'s `--cat-*`
+# tokens (and matplotlib's tab10) so plotly's colorway and our explicit-color
+# path produce identical hexes for ≤10 distinct values.
+_HUE_PALETTE_MAX = 10         # ≤10 non-numeric, no color_map → plotly --cat-* colorway
+_HUE_GREYSCALE_MAX = 30       # ≤30 numeric → greyscale ramp; above → Viridis
 _VIRIDIS_NAME = "Viridis"     # >30 numeric → continuous colorscale
+
+# Collapse budget for a *non-numeric* hue: past this many distinct values we
+# stop trying to give every category its own slot and fold the long tail into
+# a single `(other)` bucket (see `_collapse_categorical`). Set equal to the
+# greyscale ceiling so behavior at ≤30 distinct is exactly as before — the
+# collapse only changes what used to be a hard 422 (>30 non-numeric). Color
+# distinguishability is already gone well before 30 distinct hues; the budget
+# is about "show something useful," not "show everything."
+_HUE_COLOR_BUDGET = _HUE_GREYSCALE_MAX
+
+
+def _collapse_categorical(
+    labels: pd.Series,
+    *,
+    budget: int,
+    weights: pd.Series | None = None,
+) -> tuple[pd.Series, list, bool]:
+    """Fold a categorical series down to its top-`budget` values, replacing
+    the long tail with a single `(other)` bucket.
+
+    Ranking is by total `weights` per category when supplied (so a weighted
+    bar keeps the categories carrying the most synapses, not the most rows),
+    else by row count. Returns `(mapped, kept, collapsed)`:
+
+      - `mapped`  — `labels` with every non-surviving value rewritten to
+        `OTHER_LABEL`. Nulls pass through untouched: "missing" and "below the
+        cut" are different signals and must not merge (they get NULL_COLOR vs
+        OTHER_COLOR downstream).
+      - `kept`    — the surviving labels in rank order (highest first), as
+        strings. Drives `rank_ordered_color_map` so the most prominent
+        category gets the most separable color.
+      - `collapsed` — True iff at least one value was folded into `(other)`.
+
+    No-op (returns `labels` unchanged, `collapsed=False`) when the distinct
+    non-null count is already within budget.
+    """
+    non_null = labels.dropna()
+    if weights is not None:
+        ranked = (
+            pd.to_numeric(weights, errors="coerce")
+            .groupby(labels, dropna=True)
+            .sum()
+            .sort_values(ascending=False)
+        )
+    else:
+        ranked = non_null.value_counts(dropna=True)
+    distinct = list(ranked.index)
+    if len(distinct) <= budget:
+        return labels, [str(v) for v in distinct], False
+    kept = [str(v) for v in distinct[:budget]]
+    kept_set = set(distinct[:budget])
+    mapped = labels.where(labels.isna() | labels.isin(kept_set), other=OTHER_LABEL)
+    return mapped, kept, True
 
 
 def _scale_size(values: pd.Series, lo_px: float = 4.0, hi_px: float = 20.0) -> pd.Series:
@@ -641,24 +812,44 @@ def _build_scatter(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
         return fig
 
     hue_col = data[hue]
-    n_unique = int(hue_col.nunique(dropna=False))
     is_numeric = pd.api.types.is_numeric_dtype(hue_col)
 
     # When the resolver populated a universe-pinned color_map (cell-type
-    # column case), every tier below uses it for `marker.color`. The map's
-    # NULL_LABEL key is NULL_COLOR, so missing-bucket coloring is automatic.
+    # column case), the non-numeric path below uses it for `marker.color`.
+    # The map's NULL_LABEL key is NULL_COLOR, so missing-bucket coloring is
+    # automatic.
     color_map = spec.color_map
 
-    if n_unique <= _HUE_PALETTE_MAX:
-        # Categorical palette. Without color_map we let plotly cycle through
-        # the SPA's `--cat-*` colorway. With color_map we override per trace
-        # so the same hue value lands on the same color across every plot.
-        for value, sub in data.groupby(hue_col.fillna(NULL_LABEL), dropna=False):
+    if not is_numeric:
+        # Non-numeric hue → one trace per category. Past the color budget we
+        # fold the long tail into a single `(other)` bucket rather than 422-ing
+        # (color distinguishability is gone well before 30 hues anyway). Once
+        # we're dropping categories, the universe-pinned color_map's cross-plot
+        # stability is already lost, so switch to a rank-ordered palette that
+        # gives the most prominent surviving categories the most separable
+        # colors.
+        mapped, kept, collapsed = _collapse_categorical(hue_col, budget=_HUE_COLOR_BUDGET)
+        if collapsed:
+            data = data.assign(**{hue: mapped})
+            hue_col = data[hue]
+            color_map = rank_ordered_color_map(kept)
+        n_unique = int(hue_col.nunique(dropna=False))
+        # No traceable color_map and >10 distinct → an HSL palette so 11–30
+        # labels stay distinct without reading as an ordered gradient. ≤10
+        # with no color_map falls through to plotly's `--cat-*` colorway.
+        palette = (
+            _categorical_palette(n_unique)
+            if color_map is None and n_unique > _HUE_PALETTE_MAX
+            else None
+        )
+        for i, (value, sub) in enumerate(data.groupby(hue_col.fillna(NULL_LABEL), dropna=False)):
             label = NULL_LABEL if pd.isna(value) else str(value)
             sub_marker_size = marker_size.loc[sub.index] if hasattr(marker_size, "loc") else marker_size
             marker: dict = {"size": sub_marker_size}
             if color_map is not None:
                 marker["color"] = color_map.get(label, NULL_COLOR)
+            elif palette is not None:
+                marker["color"] = palette[i]
             fig.add_trace(go.Scatter(
                 x=sub[spec.x], y=sub[spec.y],
                 mode="markers", name=label,
@@ -667,39 +858,24 @@ def _build_scatter(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
             ))
         return fig
 
+    # Numeric hue.
+    n_unique = int(hue_col.nunique(dropna=False))
     if n_unique <= _HUE_GREYSCALE_MAX:
-        # 11-30 distinct values. Numeric values keep a sequential greyscale
-        # ramp — preserves visual ordering, useful for discrete-numeric hue
-        # like num_soma (0, 1, 2, ...). Non-numeric (e.g. cell_type with 18
-        # labels) gets either the universe-pinned color_map (for cell-type
-        # hues) or an HSL-rotation palette (for everything else) so labels
-        # don't read as an ordered gradient.
-        ramp = _greyscale_ramp(n_unique) if is_numeric else _categorical_palette(n_unique)
+        # ≤30 distinct numeric → a sequential greyscale ramp that preserves
+        # visual ordering, useful for discrete-numeric hue like num_soma
+        # (0, 1, 2, ...). Never collapsed: dropping middle values would
+        # destroy the ordering that's the whole point of showing it.
+        ramp = _greyscale_ramp(n_unique)
         for i, (value, sub) in enumerate(data.groupby(hue_col.fillna(NULL_LABEL), dropna=False)):
             label = NULL_LABEL if pd.isna(value) else str(value)
             sub_marker_size = marker_size.loc[sub.index] if hasattr(marker_size, "loc") else marker_size
-            color = (
-                color_map.get(label, NULL_COLOR)
-                if (color_map is not None and not is_numeric)
-                else ramp[i]
-            )
             fig.add_trace(go.Scatter(
                 x=sub[spec.x], y=sub[spec.y],
                 mode="markers", name=label,
-                marker={"size": sub_marker_size, "color": color},
+                marker={"size": sub_marker_size, "color": ramp[i]},
                 customdata=sub["root_id"].astype(str).tolist() if "root_id" in sub.columns else None,
             ))
         return fig
-
-    if not is_numeric:
-        # >30 distinct non-numeric: nothing useful to show. The resolver
-        # converts ValueError into a 422 with a hint pointing the user
-        # toward a numeric / lower-cardinality column.
-        raise ValueError(
-            f"hue column {hue!r} has {n_unique} distinct non-numeric values "
-            f"— pick a numeric column for a continuous colorscale, or a "
-            f"categorical column with ≤{_HUE_GREYSCALE_MAX} distinct values."
-        )
 
     # >30 numeric: single trace, continuous colorscale. The colorbar handles
     # the hue legend visually, so no need for a per-trace legend entry.
@@ -746,25 +922,35 @@ def _categorical_x_order(x_str: pd.Series, universe: list | None = None) -> list
 
 
 def _build_stripplot(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
-    """Categorical-x by numeric-y rendered as a jittered point cloud per
-    bucket.
+    """One-numeric-axis-by-one-categorical-axis rendered as a jittered point
+    cloud per category bucket.
 
     The user binds `x=cell_type, y=net_size_out` and gets one strip per cell
-    type — same x-axis ordering as the bar plot, so a stripplot of synapse
-    sizes can sit alongside a bar of synapse counts and the columns line up
-    one-to-one. Hue gets the universe-pinned color_map and renders side-by-
-    side strips within each x bucket via `boxmode='group'`. Without hue,
-    each x bucket is its own trace so the universe color_map maps cleanly
-    bucket → color (mirrors `_build_bar`'s no-hue branch).
+    type — same category-axis ordering as the bar plot, so a stripplot of
+    synapse sizes can sit alongside a bar of synapse counts and the columns
+    line up one-to-one. Orientation follows whichever axis is numeric:
+    categorical-x/numeric-y draws vertical (categories along x), numeric-x/
+    categorical-y draws horizontal (categories along y) — symmetric with the
+    bar's y-only horizontal mode so "bind the category to y" consistently
+    means "category on y." Hue gets the universe-pinned color_map and renders
+    side-by-side strips within each bucket via `boxmode='group'`. Without hue,
+    each bucket is its own trace so the universe color_map maps cleanly bucket
+    → color (mirrors `_build_bar`'s no-hue branch).
 
     Implemented on `go.Box` with the box itself made transparent — this is
     the documented plotly idiom for a stripplot. `boxpoints='all'` renders
-    every underlying row; `jitter` spreads them horizontally so dense
-    clusters don't overlap.
+    every underlying row; `jitter` spreads them across the bucket width so
+    dense clusters don't overlap.
     """
     if spec.x is None or spec.y is None:
         raise ValueError("stripplot requires both `x` and `y`")
     hue = _resolve_hue(spec)
+
+    # Orientation off the numeric axis. A numeric x means the categorical
+    # axis is y → horizontal strip; otherwise the classic vertical strip.
+    horizontal = pd.api.types.is_numeric_dtype(data[spec.x])
+    cat_col = spec.y if horizontal else spec.x
+    val_col = spec.x if horizontal else spec.y
 
     HIDDEN_BOX = dict(
         fillcolor="rgba(0,0,0,0)",
@@ -774,33 +960,81 @@ def _build_stripplot(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
     # the low end of `net_size` etc., so we lean on transparency + spread to
     # let the density read visually.
     #   - jitter 0.7 (≈ 70% of the bucket width) so points fill the column
-    #   - marker.size 4 — small enough that 50+ overlapping dots still
-    #     reveal individual contributors
-    #   - marker.opacity 0.55 — ~3 stacked dots saturate to ~90% opacity, so
-    #     the user can tell "a few" from "many" by darkness alone
+    #   - marker.size 5 — big enough that a pale tab20-light cell-type color
+    #     still registers on a white background, small enough that dense
+    #     buckets stay legible as a cloud
+    #   - marker.opacity 0.7 — darkens light tints toward visibility while a
+    #     stack of ~2 dots still saturates, preserving the density read
+    #   - a thin near-black outline (POINT_LINE_*) gives every dot a defined
+    #     edge, so even the palest cell-type colors read on light bg without
+    #     touching the universe palette (which has to stay stable across plots)
     POINT_JITTER = 0.7
-    POINT_SIZE = 4
-    POINT_OPACITY = 0.55
+    POINT_SIZE = 5
+    POINT_OPACITY = 0.7
+    POINT_LINE_WIDTH = 0.5
+    POINT_LINE_COLOR = "rgba(40,40,40,0.55)"
+    POINT_LINE = {"width": POINT_LINE_WIDTH, "color": POINT_LINE_COLOR}
 
-    x_str = data[spec.x].fillna(NULL_LABEL).astype(str)
+    # Median + IQR overlay. A bare stripplot makes central tendency hard to
+    # read once a bucket is dense, so we lay a thin near-black box over the
+    # dots: Q1–Q3 rectangle with a median tick, and the whisker fences pinned
+    # to the quartiles so *no whiskers* draw — the jittered dots already carry
+    # the spread and tails, so whiskers would only add ink. Lighter-weight
+    # than a violin (which the dots already out-inform) but enough to anchor
+    # the eye on the middle of each distribution.
+    SUMMARY_COLOR = "rgba(20,20,20,0.85)"
+    SUMMARY_WIDTH = 1.3
+
+    def _summary_box(cats, vals, *, offsetgroup: str | None = None) -> go.Box | None:
+        """Precomputed median + IQR box for the given (category, value) rows,
+        one box per distinct category. Returns None when nothing is numeric.
+
+        `offsetgroup` ties the overlay to a hue trace's slot under
+        `boxmode='group'` so it sits on top of *that* hue's points rather than
+        getting its own offset; omit it for the no-hue overlay path."""
+        cat_series = pd.Series(list(cats)).reset_index(drop=True)
+        val_series = pd.to_numeric(
+            pd.Series(list(vals)).reset_index(drop=True), errors="coerce"
+        )
+        frame = pd.DataFrame({"_c": cat_series, "_v": val_series}).dropna(subset=["_v"])
+        if frame.empty:
+            return None
+        q = frame.groupby("_c")["_v"].quantile([0.25, 0.5, 0.75]).unstack()
+        order = q.index.tolist()
+        q1, med, q3 = q[0.25].tolist(), q[0.5].tolist(), q[0.75].tolist()
+        kw: dict = dict(
+            q1=q1, median=med, q3=q3, lowerfence=q1, upperfence=q3,
+            boxpoints=False, showlegend=False, hoverinfo="skip", whiskerwidth=0,
+            line={"color": SUMMARY_COLOR, "width": SUMMARY_WIDTH},
+            fillcolor="rgba(0,0,0,0)",
+        )
+        if offsetgroup is not None:
+            kw["offsetgroup"] = offsetgroup
+            kw["alignmentgroup"] = "strip"
+        if horizontal:
+            kw["y"] = order
+            kw["orientation"] = "h"
+        else:
+            kw["x"] = order
+        return go.Box(**kw)
+
+    cat_str = data[cat_col].fillna(NULL_LABEL).astype(str)
 
     fig = go.Figure()
     if hue is None or hue not in data.columns:
-        # No hue → one trace per x bucket so the color_map maps cleanly
+        # No hue → one trace per category bucket so the color_map maps cleanly
         # bucket → color. Legend is suppressed because each trace is just
-        # a redundant copy of the x-axis label.
-        for label, sub in data.assign(_x=x_str).groupby("_x", dropna=False, sort=False):
+        # a redundant copy of the category-axis label.
+        for label, sub in data.assign(_cat=cat_str).groupby("_cat", dropna=False, sort=False):
             color = (
                 spec.color_map.get(label, NULL_COLOR)
                 if spec.color_map is not None
                 else None
             )
-            marker: dict = {"size": POINT_SIZE, "opacity": POINT_OPACITY}
+            marker: dict = {"size": POINT_SIZE, "opacity": POINT_OPACITY, "line": POINT_LINE}
             if color is not None:
                 marker["color"] = color
             fig.add_trace(go.Box(
-                x=[label] * len(sub),
-                y=sub[spec.y],
                 name=label,
                 showlegend=False,
                 boxpoints="all",
@@ -808,42 +1042,154 @@ def _build_stripplot(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
                 pointpos=0,
                 marker=marker,
                 customdata=sub["root_id"].astype(str).tolist() if "root_id" in sub.columns else None,
+                **_orient_axes([label] * len(sub), sub[val_col], horizontal=horizontal),
                 **HIDDEN_BOX,
             ))
+        # One overlay across every bucket, added last so it draws on top of
+        # the dots. boxmode stays the default "overlay", so it sits at each
+        # category's center.
+        summary = _summary_box(cat_str, data[val_col])
+        if summary is not None:
+            fig.add_trace(summary)
     else:
         # Hue → one trace per hue value. `boxmode='group'` side-by-sides them
-        # within each x bucket so direction=pre and direction=post for the
+        # within each bucket so direction=pre and direction=post for the
         # same cell type sit next to each other rather than overlapping.
         hue_str = data[hue].fillna(NULL_LABEL).astype(str)
-        for value, sub in data.assign(_x=x_str, _hue=hue_str).groupby("_hue", dropna=False, sort=False):
+        for value, sub in data.assign(_cat=cat_str, _hue=hue_str).groupby("_hue", dropna=False, sort=False):
             label = NULL_LABEL if pd.isna(value) else str(value)
             color = (
                 spec.color_map.get(label, NULL_COLOR)
                 if spec.color_map is not None
                 else None
             )
-            marker = {"size": POINT_SIZE, "opacity": POINT_OPACITY}
+            marker = {"size": POINT_SIZE, "opacity": POINT_OPACITY, "line": POINT_LINE}
             if color is not None:
                 marker["color"] = color
+            # Explicit offset/alignment groups (keyed by hue) so the median+IQR
+            # overlay below can share each hue's slot. Without them plotly
+            # offsets grouped boxes by trace order, and the interleaved overlay
+            # traces would each claim their own slot and drift off the dots.
             fig.add_trace(go.Box(
-                x=sub["_x"],
-                y=sub[spec.y],
                 name=label,
                 boxpoints="all",
                 jitter=POINT_JITTER,
                 pointpos=0,
                 marker=marker,
+                offsetgroup=label,
+                alignmentgroup="strip",
                 customdata=sub["root_id"].astype(str).tolist() if "root_id" in sub.columns else None,
+                **_orient_axes(sub["_cat"], sub[val_col], horizontal=horizontal),
                 **HIDDEN_BOX,
             ))
+            summary = _summary_box(sub["_cat"], sub[val_col], offsetgroup=label)
+            if summary is not None:
+                fig.add_trace(summary)
         fig.update_layout(boxmode="group")
 
-    # Pin every universe value as an x-axis slot — empty buckets show as
-    # labels with no points (the "true zero" signal mirrored from bars).
-    fig.update_xaxes(
-        categoryorder="array",
-        categoryarray=_categorical_x_order(x_str, spec.x_universe),
-    )
+    # Order + completeness, identical to the bar: pin the category order, then
+    # force every universe slot to render (the spacer surfaces zero-data cell
+    # types a strip can't zero-fill). Shared helpers keep the two axes in lock-
+    # step. `fill` parks the invisible spacer at an in-range value so it can't
+    # stretch the magnitude axis.
+    categoryarray = _categorical_x_order(cat_str, spec.x_universe)
+    _pin_category_axis(fig, categoryarray, horizontal=horizontal)
+    numeric_vals = pd.to_numeric(data[val_col], errors="coerce")
+    fill = float(numeric_vals.min()) if bool(numeric_vals.notna().any()) else 0.0
+    _force_category_slots(fig, categoryarray, horizontal=horizontal, fill=fill)
+    return fig
+
+
+# Sequential, light-at-zero colorscale for the count/weight heatmap. Viridis
+# (used for numeric *hue*) maps zero to dark purple, which would make empty
+# crosstab cells read as "some middling value" — wrong signal for a mostly-
+# sparse cell-type × cell-type grid. A white→blue ramp keeps zero ≈ blank.
+_HEATMAP_COLORSCALE = "Blues"
+
+
+def _fmt_cell(v: float) -> str:
+    """Compact in-cell label for a heatmap value. Counts / synapse sums can be
+    large, so abbreviate with k / M to keep the text inside the cell."""
+    v = float(v)
+    if abs(v) >= 1_000_000:
+        return f"{v / 1e6:.1f}M"
+    if abs(v) >= 1_000:
+        return f"{v / 1e3:.1f}k"
+    if v == int(v):
+        return str(int(v))
+    return f"{v:.1f}"
+
+
+def _build_heatmap(data: pd.DataFrame, spec: PlotSpec) -> go.Figure:
+    """Categorical-x by categorical-y rendered as a 2D-histogram heatmap.
+
+    Each cell is the count of rows in that (x, y) bucket, or — when `weight`
+    is bound — the sum of the weight column over the bucket (e.g. total
+    synapses per cell-type × cell-type pair rather than partner count). Both
+    axes are categorical, so they reuse the same order + completeness logic as
+    the bar / stripplot: every universe category gets a row/column, with empty
+    pairs shown as explicit zeros rather than silently dropped — so the grid is
+    comparable across neurons. Null buckets sort to the end on each axis.
+    """
+    if spec.x is None or spec.y is None:
+        raise ValueError("heatmap requires both `x` and `y`")
+
+    x_str = data[spec.x].fillna(NULL_LABEL).astype(str)
+    y_str = data[spec.y].fillna(NULL_LABEL).astype(str)
+    use_weight = bool(spec.weight) and spec.weight in data.columns
+
+    frame = pd.DataFrame({"_x": x_str.values, "_y": y_str.values})
+    if use_weight:
+        frame["_v"] = pd.to_numeric(data[spec.weight], errors="coerce").fillna(0).values
+        magnitude = _format_label(spec.weight)
+    else:
+        frame["_v"] = 1
+        magnitude = "count"
+    pivot = frame.pivot_table(index="_y", columns="_x", values="_v", aggfunc="sum", fill_value=0)
+
+    # Order + completeness on both axes, via the shared categorical ordering.
+    x_order = _categorical_x_order(x_str, spec.x_universe)
+    y_order = _categorical_x_order(y_str, spec.y_universe)
+    pivot = pivot.reindex(index=y_order, columns=x_order, fill_value=0)
+
+    zvals = pivot.values
+    zmax = float(zvals.max()) if zvals.size else 0.0
+
+    fig = go.Figure(go.Heatmap(
+        x=x_order,
+        y=y_order,
+        z=zvals,
+        zmin=0,
+        colorscale=_HEATMAP_COLORSCALE,
+        colorbar={"title": magnitude},
+        xgap=1,
+        ygap=1,
+        # Values are printed in-cell (below); a tooltip would just occlude the
+        # grid it's hovering over, so suppress it entirely.
+        hoverinfo="skip",
+    ))
+
+    # In-cell value labels instead of tooltips. Zeros are left blank — the
+    # light cell already reads as empty, and labeling every empty pair on the
+    # universe-complete grid would bury the real values under a wall of "0"s.
+    # Text flips to white on the darker high-value cells (> half the max) so it
+    # stays legible against the top of the Blues ramp.
+    annotations = []
+    for i, yv in enumerate(y_order):
+        for j, xv in enumerate(x_order):
+            v = zvals[i][j]
+            if v == 0:
+                continue
+            annotations.append(dict(
+                x=xv, y=yv, xref="x", yref="y",
+                text=_fmt_cell(v), showarrow=False,
+                font={"size": 10, "color": "white" if v > 0.5 * zmax else "#1a1a1a"},
+            ))
+    fig.update_layout(annotations=annotations)
+
+    # Pin both categorical axes so the grid order is stable across neurons.
+    fig.update_xaxes(categoryorder="array", categoryarray=x_order)
+    fig.update_yaxes(categoryorder="array", categoryarray=y_order)
     return fig
 
 
@@ -852,6 +1198,7 @@ _BUILDERS = {
     "histogram": _build_histogram,
     "scatter": _build_scatter,
     "stripplot": _build_stripplot,
+    "heatmap": _build_heatmap,
 }
 
 
@@ -1615,32 +1962,48 @@ def resolve_plot(
 
     # Dynamic kind dispatch happens here (post-decoration-merge) so we can
     # inspect dtypes on the resolved frame:
-    #   - x AND y, x categorical, y numeric → stripplot (one jittered cloud
-    #     per x bucket; same x-axis ordering as bar so views align)
-    #   - x AND y, both numeric (or both categorical) → scatter
-    #   - x only, x non-numeric or weight bound → bar
+    #   - x AND y, exactly one axis numeric → stripplot (one jittered cloud
+    #     per category bucket; same axis ordering as bar so views align).
+    #     Categorical-x/numeric-y is vertical; numeric-x/categorical-y is
+    #     horizontal — the builder orients off whichever axis is numeric.
+    #   - x AND y, both numeric → scatter
+    #   - x AND y, both categorical → heatmap (2D-histogram crosstab; cell =
+    #     row count, or weight-sum when weight is bound)
+    #   - x only, x non-numeric or weight bound → bar (vertical)
     #   - x only, x numeric, no weight → histogram
-    #   - y only → histogram
+    #   - y only, y non-numeric or weight bound → bar (horizontal)
+    #   - y only, y numeric, no weight → histogram
+    # The single-axis branches are symmetric: whichever axis is bound carries
+    # the variable, the opposite axis carries the count. A categorical
+    # variable becomes a bar (so it gets stable ordering + true-zero universe
+    # buckets); a numeric one becomes a histogram. y-only just orients those
+    # horizontally.
+    def _is_numeric_col(col: str | None) -> bool:
+        return col is not None and col in df.columns and pd.api.types.is_numeric_dtype(df[col])
+
     if spec.dynamic:
         has_x = spec.x is not None
         has_y = spec.y is not None
         has_weight = spec.weight is not None
         if has_x and has_y:
-            x_series = df[spec.x] if spec.x in df.columns else None
-            y_series = df[spec.y] if spec.y in df.columns else None
-            x_is_numeric = x_series is not None and pd.api.types.is_numeric_dtype(x_series)
-            y_is_numeric = y_series is not None and pd.api.types.is_numeric_dtype(y_series)
-            # Categorical x + numeric y is the stripplot signature. The
-            # reverse (numeric x + categorical y) falls through to scatter
-            # for now — if it turns out to be a common ask, swapping to a
-            # horizontal stripplot is a one-line change.
-            chosen = "stripplot" if (not x_is_numeric and y_is_numeric) else "scatter"
+            x_is_numeric = _is_numeric_col(spec.x)
+            y_is_numeric = _is_numeric_col(spec.y)
+            # Exactly one numeric axis → stripplot: numeric values jittered
+            # within each bucket of the categorical axis. Categorical-x/
+            # numeric-y draws vertical, numeric-x/categorical-y horizontal
+            # (the builder picks orientation off the numeric axis). Both
+            # numeric → scatter; both categorical → heatmap (count / weight-sum
+            # crosstab).
+            if x_is_numeric != y_is_numeric:
+                chosen = "stripplot"
+            elif x_is_numeric:
+                chosen = "scatter"
+            else:
+                chosen = "heatmap"
         elif has_x and not has_y:
-            x_series = df[spec.x] if spec.x in df.columns else None
-            x_is_numeric = x_series is not None and pd.api.types.is_numeric_dtype(x_series)
-            chosen = "bar" if (not x_is_numeric or has_weight) else "histogram"
+            chosen = "bar" if (not _is_numeric_col(spec.x) or has_weight) else "histogram"
         elif has_y and not has_x:
-            chosen = "histogram"
+            chosen = "bar" if (not _is_numeric_col(spec.y) or has_weight) else "histogram"
         else:
             raise ValueError(
                 "dynamic plot needs at least one of `x` or `y` bound — pick a column."
@@ -1671,29 +2034,50 @@ def resolve_plot(
         return universe or None
 
     hue_universe = _column_universe(spec.hue)
-    # Stash on spec only for kinds where the x-axis is categorical and the
-    # builder honors `spec.x_universe` (true-zero rendering on bar / strip).
-    x_universe = (
-        _column_universe(spec.x) if spec.kind in ("bar", "stripplot") else None
-    )
-
-    # Universe-pinned color map. Hue wins when both x and hue are categorical
-    # and traceable — that's the conventional plotly convention (hue drives
-    # color). Without hue, bar and stripplot fall back to coloring by the x
-    # bucket so cell-type colors stay consistent with a hue-driven plot of
-    # the same column elsewhere on the rail.
+    # The "category axis" is the one carrying discrete labels: x for a
+    # vertical bar / stripplot, y for a y-only horizontal bar or a
+    # numeric-x/categorical-y horizontal stripplot. Its universe drives
+    # `spec.x_universe` (true-zero rendering on bar / strip) regardless of
+    # which axis it physically sits on — the field name is historical. For a
+    # two-axis stripplot the category axis is whichever side isn't numeric;
+    # for everything else it's the single bound axis (x first, else y).
+    #
+    # The heatmap is the exception: *both* axes are categorical, so each gets
+    # its own universe (x_universe + y_universe) and there's no single category
+    # axis. Color there encodes magnitude via a colorscale, not a categorical
+    # color_map, so the color_map block below is skipped.
+    y_universe = None
     color_map = None
-    if hue_universe:
-        color_map = resolve_categorical_color_map(
-            universe=hue_universe,
-            observed=df[spec.hue].dropna().unique().tolist(),
+    if spec.kind == "heatmap":
+        x_universe = _column_universe(spec.x)
+        y_universe = _column_universe(spec.y)
+    else:
+        if spec.kind == "stripplot" and spec.x is not None and spec.y is not None:
+            cat_axis_col = spec.y if _is_numeric_col(spec.x) else spec.x
+        else:
+            cat_axis_col = spec.x if spec.x is not None else spec.y
+        x_universe = (
+            _column_universe(cat_axis_col) if spec.kind in ("bar", "stripplot") else None
         )
-    elif x_universe and not spec.hue:
-        color_map = resolve_categorical_color_map(
-            universe=x_universe,
-            observed=df[spec.x].dropna().unique().tolist(),
-        )
-    spec = spec.model_copy(update={"color_map": color_map, "x_universe": x_universe})
+
+        # Universe-pinned color map. Hue wins when both the category axis and
+        # hue are categorical and traceable — that's the conventional plotly
+        # convention (hue drives color). Without hue, bar and stripplot fall
+        # back to coloring by the category bucket so cell-type colors stay
+        # consistent with a hue-driven plot of the same column elsewhere.
+        if hue_universe:
+            color_map = resolve_categorical_color_map(
+                universe=hue_universe,
+                observed=df[spec.hue].dropna().unique().tolist(),
+            )
+        elif x_universe and not spec.hue and cat_axis_col in df.columns:
+            color_map = resolve_categorical_color_map(
+                universe=x_universe,
+                observed=df[cat_axis_col].dropna().unique().tolist(),
+            )
+    spec = spec.model_copy(update={
+        "color_map": color_map, "x_universe": x_universe, "y_universe": y_universe,
+    })
 
     # Bound axes that can't render → placeholder figure, not a red 422.
     # Two cases handled symmetrically:
@@ -1740,16 +2124,18 @@ def resolve_plot(
         col = getattr(spec, ch)
         if col and col not in df.columns:
             spec = spec.model_copy(update={ch: None})
-    # Histogram needs *something* to bin; scatter and stripplot need both
-    # axes; bar needs at least x.
+    # Histogram needs *something* to bin; scatter / stripplot / heatmap need
+    # both axes; bar needs at least x.
     if spec.kind == "histogram" and not (spec.x or spec.y):
         raise ValueError("histogram needs `x` or `y` bound.")
     if spec.kind == "scatter" and (spec.x is None or spec.y is None):
         raise ValueError("scatter plot requires both `x` and `y` bound.")
     if spec.kind == "stripplot" and (spec.x is None or spec.y is None):
         raise ValueError("stripplot requires both `x` and `y` bound.")
-    if spec.kind == "bar" and not spec.x:
-        raise ValueError("bar plot requires `x` bound.")
+    if spec.kind == "heatmap" and (spec.x is None or spec.y is None):
+        raise ValueError("heatmap requires both `x` and `y` bound.")
+    if spec.kind == "bar" and not (spec.x or spec.y):
+        raise ValueError("bar plot requires `x` or `y` bound.")
 
     builder = _BUILDERS.get(spec.kind)
     if builder is None:

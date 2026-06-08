@@ -136,21 +136,33 @@ function isCellPositionColumn(
 // (set by the backend's `_apply_auto_titles`), so the chip stays compact
 // instead of cramming the bindings into a long pill that overflows the
 // panel frame.
-function predictChartKind(
+//
+// Exported for `DynamicPlotPanel.test.tsx`, which locks this against the
+// backend's dispatch table (`tests/test_plots_dispatch.py`) so the chip
+// label never drifts from the chart the backend actually renders.
+export function predictChartKind(
   bindings: PlotBindings,
   xIsNumeric: boolean,
   yIsNumeric: boolean,
-): "scatter" | "stripplot" | "bar" | "histogram" | null {
+): "scatter" | "stripplot" | "bar" | "histogram" | "heatmap" | null {
   const hasX = !!bindings.x;
   const hasY = !!bindings.y;
   const hasWeight = !!bindings.weight;
   if (hasX && hasY) {
-    return !xIsNumeric && yIsNumeric ? "stripplot" : "scatter";
+    // Exactly one numeric axis → stripplot (backend orients it: categorical-x
+    // vertical, categorical-y horizontal). Both numeric → scatter; both
+    // categorical → heatmap (count / weight-sum crosstab).
+    if (xIsNumeric !== yIsNumeric) return "stripplot";
+    return xIsNumeric ? "scatter" : "heatmap";
   }
   if (hasX && !hasY) {
     return !xIsNumeric || hasWeight ? "bar" : "histogram";
   }
-  if (hasY && !hasX) return "histogram";
+  // y-only mirrors x-only: a categorical (or weighted) y becomes a bar (drawn
+  // horizontally by the backend), a numeric y becomes a histogram.
+  if (hasY && !hasX) {
+    return !yIsNumeric || hasWeight ? "bar" : "histogram";
+  }
   return null;
 }
 
@@ -315,6 +327,10 @@ export function DynamicPlotPanel({
   // The `|| !!bindings.weight` clause prevents weight from greying itself out
   // the moment it's chosen on a numeric-x case.
   const haveBar = !!bindings.x && !bindings.y && (!xIsNumeric || !!bindings.weight);
+  // Heatmap dispatch: both axes bound and both categorical. Weight is the
+  // summed aggregation here (count otherwise), so it stays enabled; hue / size
+  // don't apply (color encodes magnitude via the colorscale).
+  const haveHeatmap = chartKind === "heatmap";
 
   const scope: PanelScope = (bindings.scope ?? "both") as PanelScope;
 
@@ -472,12 +488,13 @@ export function DynamicPlotPanel({
             <ScopeSelect value={scope} onChange={setScope} />
           </span>
           {(Object.keys(CHANNEL_LABEL) as Channel[]).map((ch) => {
-            const disabledReason =
-              (ch === "hue" || ch === "size") && !haveScatter
-                ? "needs both x and y"
-                : ch === "weight" && !haveBar
-                  ? "needs categorical x with no y"
-                  : null;
+            let disabledReason: string | null = null;
+            if (ch === "hue" || ch === "size") {
+              if (haveHeatmap) disabledReason = "not used on a heatmap";
+              else if (!haveScatter) disabledReason = "needs both x and y";
+            } else if (ch === "weight" && !(haveBar || haveHeatmap)) {
+              disabledReason = "needs a categorical axis (bar or heatmap)";
+            }
             const isAxis = ch === "x" || ch === "y";
             return (
               <span key={ch} className={`dynamic-picker-group${isAxis ? " axis" : ""}`}>
