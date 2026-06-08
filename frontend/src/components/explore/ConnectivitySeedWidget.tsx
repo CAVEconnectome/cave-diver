@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useResolveCellIds } from "../../api/cellIds";
 import { useSeedSummary } from "../../api/embeddings";
+import { useCellIdLookupMutation } from "../../api/queries";
 
-/** Parse a pasted blob of root_ids. Accepts space/comma/newline-separated
- *  lists (Neuroglancer `segments=` URL fragments, notebook clipboard
- *  pastes, column copies all "just work"). Returns the cleaned list of
- *  unique integer-shaped tokens preserving order.
+type SeedInputMode = "root_id" | "cell_id";
+
+/** Parse a pasted blob of integer ids (root_id or cell_id). Accepts
+ *  space/comma/newline-separated lists (Neuroglancer `segments=` URL
+ *  fragments, notebook clipboard pastes, column copies all "just
+ *  work"). Returns the cleaned list of unique integer-shaped tokens
+ *  preserving order.
  *
- *  The seed mechanism today binds to a single root_id at a time; the
- *  caller toasts when more than one parses and uses the first. The
- *  parser still returns the full list so the toast can report the
+ *  The seed mechanism today binds to a single id at a time; the caller
+ *  toasts when more than one parses and uses the first. The parser
+ *  still returns the full list so the toast can report the
  *  dropped-count accurately. */
-function parseRootIds(raw: string): string[] {
+function parseIntIds(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
   const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
@@ -67,6 +71,7 @@ export function ConnectivitySeedWidget({
   onMarkSeedChange,
 }: Props) {
   const [draft, setDraft] = useState("");
+  const [mode, setMode] = useState<SeedInputMode>("root_id");
   const [warning, setWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Clear the draft input when the URL state diverges from what we last
@@ -82,6 +87,19 @@ export function ConnectivitySeedWidget({
       lastSubmittedRef.current = seedRootId;
     }
   }, [seedRootId]);
+
+  // Imperative cell_id → root_id resolver, used only when mode is
+  // "cell_id". The URL seed contract stays root_id-only (the connectivity
+  // bundle is keyed by root_id); cell_id input is translated at submit
+  // time. Per the Identity-boundary design rule, cell_ids are the stable
+  // explorer-side identity, so accepting them here matches how users
+  // think about cells inside /explore.
+  const cellIdLookup = useCellIdLookupMutation();
+
+  // Cell_id resolution needs a frozen mat_version (the resolver isn't
+  // applicable in live mode — same gate as the reverse resolver below).
+  const cellIdModeAvailable = !!ds && matVersion !== "live" && matVersion !== null;
+  const effectiveMode: SeedInputMode = cellIdModeAvailable ? mode : "root_id";
 
   // Resolve the current seed root_id → cell_id so users can confirm
   // they pasted the right one (and so the breadcrumb shows the
@@ -113,13 +131,17 @@ export function ConnectivitySeedWidget({
       : null,
   );
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setWarning(null);
-    const ids = parseRootIds(draft);
+    const ids = parseIntIds(draft);
     if (ids.length === 0) {
-      setError("Paste a root id (integer).");
+      setError(
+        effectiveMode === "cell_id"
+          ? "Paste a cell id (integer)."
+          : "Paste a root id (integer).",
+      );
       return;
     }
     if (ids.length > 1) {
@@ -127,8 +149,31 @@ export function ConnectivitySeedWidget({
         `Multi-seed aggregates aren't supported yet — keeping the first id, dropped ${ids.length - 1}.`,
       );
     }
-    onChange(ids[0]);
-    lastSubmittedRef.current = ids[0];
+    const firstId = ids[0];
+    if (effectiveMode === "cell_id") {
+      // Translate cell_id → root_id before writing `?seed=`. Disabled
+      // above when ds/matVersion aren't ready, so the non-null asserts
+      // are safe.
+      try {
+        const resp = await cellIdLookup.mutateAsync({
+          ds: ds!,
+          matVersion,
+          cellIds: [firstId],
+        });
+        const rootId = resp.cell_to_root?.[firstId] ?? null;
+        if (!rootId) {
+          setError(`cell_id ${firstId} doesn't map to a root_id in this version.`);
+          return;
+        }
+        onChange(rootId);
+        lastSubmittedRef.current = rootId;
+      } catch {
+        setError("Failed to resolve cell_id — try again.");
+      }
+      return;
+    }
+    onChange(firstId);
+    lastSubmittedRef.current = firstId;
   };
 
   const handleClear = () => {
@@ -144,17 +189,41 @@ export function ConnectivitySeedWidget({
   return (
     <div className="seed-widget">
       <form onSubmit={handleSubmit} className="seed-widget-form">
+        <select
+          className="seed-widget-mode"
+          value={effectiveMode}
+          onChange={(e) => setMode(e.target.value as SeedInputMode)}
+          disabled={!cellIdModeAvailable}
+          aria-label="Seed id type"
+          title={
+            cellIdModeAvailable
+              ? "Switch between pasting a root_id or a cell_id"
+              : "cell_id resolution requires a frozen materialization version"
+          }
+        >
+          <option value="root_id">root_id</option>
+          <option value="cell_id">cell_id</option>
+        </select>
         <input
           type="text"
           inputMode="numeric"
           autoComplete="off"
-          placeholder="Paste a root_id"
+          placeholder={
+            effectiveMode === "cell_id" ? "Paste a cell_id" : "Paste a root_id"
+          }
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          aria-label="Connectivity seed root_id"
+          aria-label={
+            effectiveMode === "cell_id"
+              ? "Connectivity seed cell_id"
+              : "Connectivity seed root_id"
+          }
         />
-        <button type="submit" disabled={!draft.trim()}>
-          Set seed
+        <button
+          type="submit"
+          disabled={!draft.trim() || cellIdLookup.isPending}
+        >
+          {cellIdLookup.isPending ? "Resolving…" : "Set seed"}
         </button>
         {seedRootId && (
           <button type="button" onClick={handleClear}>

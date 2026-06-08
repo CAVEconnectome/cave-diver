@@ -10,7 +10,7 @@ name = "cave-diver"
 version = "2.2.7"
 description = "CAVE Diver — a Flask API + React SPA for diving into CAVE connectomics data"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 license = { text = "MIT" }
 authors = [
     { name = "Casey Schneider-Mizell", email = "caseysm@gmail.com" },

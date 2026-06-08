@@ -26,6 +26,16 @@ const BASE_RGBA_NO_HIGHLIGHT: [number, number, number, number] = [91, 139, 209, 
 const BASE_RGBA_WITH_HIGHLIGHT: [number, number, number, number] = [229, 231, 235, 90]; // pale gray, low alpha — recedes
 const HIGHLIGHT_RGBA: [number, number, number, number] = [245, 158, 11, 255]; // #f59e0b
 const NULL_RGBA: [number, number, number, number] = [220, 220, 220, 220]; // #dcdcdc — null-color slot
+// In-scope but inactive on the current color channel — e.g. a seed color
+// column where this cell isn't a partner (value 0/null). These cells are
+// part of the working set, NOT background, so they must read distinctly
+// from the out-of-scope ghost fill (BASE_RGBA_WITH_HIGHLIGHT): a present,
+// neutral cool-gray rather than the pale near-white ghost. Tuned to still
+// recede under the connected/colored points that draw on top of it. Their
+// SIZE still follows the size channel — only the (absent) color is
+// neutralized. Conflating this with the ghost is what made a scope of
+// non-partners look like the cells had left the dataset.
+const INSCOPE_INACTIVE_RGBA: [number, number, number, number] = [158, 168, 184, 130]; // #9ea8b8 slate-gray
 const FOCUSED_VIEW_ZOOM = 0; // initial zoom; deck.gl tunes to fit via fitBounds below.
 
 /** Amount to desaturate base-layer points toward grayscale when a
@@ -116,8 +126,15 @@ interface Props {
     cellIds: string[],
     mode: "replace" | "add" | "subtract",
   ) => void;
-  /** Called when the user clicks a single point. */
-  onPointClick?: (cellId: string) => void;
+  /** Called when the user shift- or alt-clicks a single point.
+   *  `mode` mirrors the lasso modifier semantics:
+   *    `add`      — Shift-click — union the cell into the selection bag.
+   *    `subtract` — Alt-click   — remove the cell from the bag.
+   *  Plain (un-modified) clicks do NOT call this handler: a neutral
+   *  left-click stays neutral so users can poke at points without
+   *  mutating selection. Only fires for in-scope, pickable points
+   *  (out-of-scope ghosts have pickable=false on their layer). */
+  onPointClick?: (cellId: string, mode: "add" | "subtract") => void;
   /** Optional fixed height. When unset, the component fills its
    *  parent (use this in flex layouts where the parent owns sizing).
    *  Required when the parent has no intrinsic height. */
@@ -203,6 +220,36 @@ function numericToColor(
   if (hi <= lo) return sampleColormap(cmap, 0.5);
   const t = Math.max(0, Math.min(1, piecewiseT(v, lo, hi, center)));
   return sampleColormap(cmap, t);
+}
+
+/** Seed count columns where `0` means "not connected in this direction"
+ *  (no synapses / not a partner) — i.e. informative absence. For the
+ *  per-direction aggregation columns (`seed_net_size_*`,
+ *  `seed_mean_size_*`, …) absence is encoded as NaN instead, and a real
+ *  `0` is a legitimate value that must stay on the active mapping. See
+ *  services/seed.py for how the projection emits each. */
+const SEED_COUNT_COLUMNS = new Set([
+  "seed_n_syn_in",
+  "seed_n_syn_out",
+  "seed_is_partner",
+]);
+
+/** True when `column` is a seed-derived (connectivity-to-the-seed)
+ *  channel. */
+function isSeedColumn(column: string | null | undefined): column is string {
+  return typeof column === "string" && column.startsWith("seed_");
+}
+
+/** "Not connected on this metric" for a `seed_*` channel. `null`/NaN is
+ *  always absence; `0` is absence only for the count columns (where it
+ *  means no synapses). Shared by the color AND size channels so both
+ *  render connectivity absence identically — neutral / floored, off the
+ *  active mapping — rather than diverging (color hid 0s while size
+ *  rank-scaled them as ordinary small values). */
+function seedAbsent(column: string, v: unknown): boolean {
+  if (v === null || v === undefined) return true;
+  if (typeof v === "number" && !Number.isFinite(v)) return true;
+  return v === 0 && SEED_COUNT_COLUMNS.has(column);
 }
 
 // --- main component ---------------------------------------------------------
@@ -723,10 +770,23 @@ export const UniverseScatter = forwardRef<UniverseScatterHandle, Props>(function
   }, [partition, seedCellId]);
 
   const handleClick = useCallback(
-    (info: { object?: unknown }) => {
+    (
+      info: { object?: unknown },
+      event: { srcEvent?: { shiftKey?: boolean; altKey?: boolean } },
+    ) => {
       if (!info?.object) return;
       const row = info.object as RenderRow;
-      onPointClick?.(row.id);
+      // Conservative gesture: only shift- or alt-click mutates the
+      // selection bag. Plain click stays neutral so the canvas remains
+      // safe to poke at (the hover tooltip already covers "what cell is
+      // this"). Shift wins over Alt when both are held — same
+      // ambiguity-resolution as the lasso.
+      const src = event?.srcEvent;
+      if (src?.shiftKey) {
+        onPointClick?.(row.id, "add");
+      } else if (src?.altKey) {
+        onPointClick?.(row.id, "subtract");
+      }
     },
     [onPointClick],
   );
@@ -1136,6 +1196,9 @@ export const UniverseScatter = forwardRef<UniverseScatterHandle, Props>(function
             {tooltip.lines.map((line, i) => (
               <div key={i}>{line}</div>
             ))}
+            <div className="universe-tooltip-hint">
+              <kbd>⇧</kbd> click — add · <kbd>⌥</kbd> click — remove
+            </div>
           </div>
         );
       })()}
@@ -1241,8 +1304,17 @@ function buildPartition(
   // now driven by the size-range slider without a refetch.
   let sizePx: number[] | null = null;
   if (data.size) {
+    // Seed size channels: a "not connected" value (see `seedAbsent`) is
+    // informative absence, not a small value. Mask it to null so it
+    // floors to sizeMinPx and is excluded from the rank scale — the size
+    // gradient then spans only the connected cells, mirroring how the
+    // color channel excludes absence from the colormap range.
+    const sizeCol = data.size.column;
+    const sizeValues = isSeedColumn(sizeCol)
+      ? data.size.values.map((v) => (seedAbsent(sizeCol, v) ? null : v))
+      : data.size.values;
     sizePx = rankScaleToPx(
-      data.size.values,
+      sizeValues,
       opts.sizeMinPx,
       opts.sizeMaxPx,
       opts.sizeDataMin,
@@ -1258,19 +1330,16 @@ function buildPartition(
   const yScale = ySpan > 0 ? 1 / ySpan : 0;
   const colorBlock = data.color;
   const sizeBlock = data.size;
-  // A `seed_*` numeric color channel encodes connectivity to the seed.
-  // A value of 0 means "not connected on this metric" — informative
-  // absence, not a genuine low value. Treat 0 as null: it drops out of
-  // the colormap range (so the gradient spans only the connected cells)
-  // and renders in the recessed background color rather than the low
-  // end of the colormap. NaN-valued seed columns (the per-direction
-  // aggregations for non-partners) already behave this way.
+  // A `seed_*` numeric channel encodes connectivity to the seed. A cell
+  // that's "not connected on this metric" (see `seedAbsent`) is
+  // informative absence, not a genuine low value: it drops out of the
+  // active mapping (colormap range / size rank) so the gradient spans
+  // only the connected cells, and renders in the in-scope-inactive
+  // neutral / size floor rather than the low end of the scale. Color
+  // and size run the SAME predicate so a seed channel reads identically
+  // whichever way it's bound.
   const seedNumericColor =
-    colorBlock?.kind === "numeric" &&
-    typeof colorBlock.column === "string" &&
-    colorBlock.column.startsWith("seed_");
-  const isSeedAbsentValue = (v: unknown): boolean =>
-    v === 0 || v === null || v === undefined;
+    colorBlock?.kind === "numeric" && isSeedColumn(colorBlock.column);
   const hasScope = !!inScope;
   const hasSelected = !!selected && selected.size > 0;
   // "Recede the rest" condition — when a scope OR a selection is
@@ -1297,9 +1366,10 @@ function buildPartition(
     let hi = Number.NEGATIVE_INFINITY;
     for (const v of colorBlock.values) {
       if (typeof v !== "number" || !Number.isFinite(v)) continue;
-      // Seed columns: 0 = "not connected" — exclude from the colormap
-      // range so the gradient stretches over the connected cells only.
-      if (seedNumericColor && v === 0) continue;
+      // Seed columns: a "not connected" value is informative absence —
+      // exclude it so the gradient stretches over the connected cells
+      // only. (`colorBlock.column` is a string when seedNumericColor.)
+      if (seedNumericColor && seedAbsent(colorBlock.column, v)) continue;
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     }
@@ -1387,19 +1457,22 @@ function buildPartition(
       rgb = desaturate(rgb, BASE_DESATURATE_WHEN_HIGHLIGHT);
     }
     // Connectivity-seed "not connected" cells: a 0 / null value on a
-    // seed_* numeric color channel renders as recessed background
-    // rather than a colormap color, so the cells actually connected to
-    // the seed own the gradient. A highlighted (selected) cell keeps
-    // its highlight — selection outranks the channel signal.
+    // seed_* numeric color channel renders in the neutral in-scope-
+    // inactive fill rather than a colormap color, so the cells actually
+    // connected to the seed own the gradient. This is deliberately NOT
+    // the out-of-scope ghost fill (applied below) — a non-partner is
+    // still in the working set, just inactive on this channel. A
+    // highlighted (selected) cell keeps its highlight — selection
+    // outranks the channel signal.
     const isSeedConnected =
-      seedNumericColor && !isSeedAbsentValue(colorBlock!.values[i]);
+      seedNumericColor && !seedAbsent(colorBlock!.column, colorBlock!.values[i]);
     if (seedNumericColor && !isHighlight && !isSeedConnected) {
       rgb = [
-        BASE_RGBA_WITH_HIGHLIGHT[0],
-        BASE_RGBA_WITH_HIGHLIGHT[1],
-        BASE_RGBA_WITH_HIGHLIGHT[2],
+        INSCOPE_INACTIVE_RGBA[0],
+        INSCOPE_INACTIVE_RGBA[1],
+        INSCOPE_INACTIVE_RGBA[2],
       ];
-      alpha = BASE_ALPHA_WHEN_HIGHLIGHT;
+      alpha = INSCOPE_INACTIVE_RGBA[3];
     }
     // Out-of-scope cells (ghost mode only — hide path skipped them
     // upstream). Override channel color entirely so they read as a
@@ -1419,7 +1492,15 @@ function buildPartition(
     // Highlight gets a small absolute bump regardless of mode so it
     // still stands out from the base layer.
     let radius: number;
-    if (sizePx) {
+    if (!isInScope) {
+      // Out-of-scope ghosts carry no channel signal — a uniform
+      // recessed size (the no-channel base size), NOT the per-cell
+      // size-channel value. Without this they grow/shrink with the
+      // size slider and a big-valued ghost can dominate the in-scope
+      // set it's supposed to sit behind. (The color/alpha override
+      // below already recedes them; this completes it for size.)
+      radius = opts.sizeMinPx;
+    } else if (sizePx) {
       radius = sizePx[i];
       if (isHighlight) radius += 1;
     } else {

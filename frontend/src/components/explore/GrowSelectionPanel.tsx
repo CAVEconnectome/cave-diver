@@ -487,7 +487,7 @@ export function GrowSelectionPanel({
             step={0.05}
             formatValue={(v) => `${(v * 100).toFixed(0)}%`}
             onChange={({ min: v }) => {
-              if (v === undefined || !Number.isFinite(v)) return;
+              if (v == null || !Number.isFinite(v)) return;
               // Default 0.9 → null in URL (clean shareable link); any
               // other value persists.
               setVarianceRaw(Math.abs(v - 0.9) < 1e-6 ? null : v.toFixed(2));

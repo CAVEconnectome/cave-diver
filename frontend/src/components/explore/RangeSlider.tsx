@@ -42,7 +42,17 @@ interface Props {
   /** Fires when the user clicks the reset pill. Caller decides what
    *  "reset" means (drop URL state, restore midpoint, etc). */
   onCenterReset?: () => void;
-  onChange: (next: { min?: number; max?: number }) => void;
+  /** When true, dragging a thumb all the way to its data bound emits
+   *  `null` for that endpoint instead of the bound value — i.e. "no
+   *  clip", the norm spans the full data range. Used by the color /
+   *  size *data-range* sliders so dragging the min back to the data
+   *  minimum restores every clamped point (rather than re-clipping AT
+   *  the minimum, which an inclusive `<=` boundary keeps pinned —
+   *  especially visible on integer count columns with mass at the low
+   *  end). Left off for the px-size slider, whose endpoints are always
+   *  concrete pixel values. */
+  clearAtBound?: boolean;
+  onChange: (next: { min?: number | null; max?: number | null }) => void;
 }
 
 /**
@@ -75,6 +85,7 @@ export function RangeSlider({
   centerIsExplicit,
   onCenterChange,
   onCenterReset,
+  clearAtBound,
   onChange,
 }: Props) {
   const isSingle = mode === "single";
@@ -87,16 +98,18 @@ export function RangeSlider({
     (v: number) => {
       // In single mode there's no max thumb to clamp against.
       const clamped = isSingle ? v : Math.min(v, max - effStep);
-      onChange({ min: clamped });
+      // At the data minimum, a clearable slider means "no low clip".
+      onChange({ min: clearAtBound && clamped <= bound.lo ? null : clamped });
     },
-    [isSingle, max, effStep, onChange],
+    [isSingle, max, effStep, clearAtBound, bound.lo, onChange],
   );
   const handleMax = useCallback(
     (v: number) => {
       const clamped = Math.max(v, min + effStep);
-      onChange({ max: clamped });
+      // At the data maximum, a clearable slider means "no high clip".
+      onChange({ max: clearAtBound && clamped >= bound.hi ? null : clamped });
     },
-    [min, effStep, onChange],
+    [min, effStep, clearAtBound, bound.hi, onChange],
   );
   const handleCenter = useCallback(
     (v: number) => {

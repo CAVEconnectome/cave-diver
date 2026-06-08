@@ -4833,6 +4833,22 @@ details.tour-section > summary > h4 {
   z-index: 3;
   pointer-events: none;
 }
+.universe-tooltip-hint {
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px solid rgba(255, 255, 255, 0.15);
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.7);
+  font-family: var(--font-sans, system-ui, sans-serif);
+}
+.universe-tooltip-hint kbd {
+  display: inline-block;
+  padding: 0 3px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 2px;
+}
 
 /* ---- Size range slider (dual-thumb) ---------------------------------- */
 .size-range-slider {
@@ -6133,6 +6149,21 @@ details.tour-section > summary > h4 {
   border: 1px solid rgba(0, 0, 0, 0.15);
   border-radius: 3px;
   background: var(--bg, #fff);
+}
+.seed-widget-form .seed-widget-mode {
+  padding: 4px 8px;
+  font-size: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  border-radius: 3px;
+  background: var(--surface, #f6f7f8);
+  cursor: pointer;
+}
+.seed-widget-form .seed-widget-mode:hover:not(:disabled) {
+  background: var(--surface-hover, #ebedef);
+}
+.seed-widget-form .seed-widget-mode:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .seed-widget-form button {
   padding: 4px 8px;
