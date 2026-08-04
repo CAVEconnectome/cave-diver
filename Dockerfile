@@ -139,11 +139,12 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     CDV_PORT=8000 \
     CDV_WORKERS=1 \
+    CDV_THREADS=8 \
     CDV_TIMEOUT=120
 
 EXPOSE 8000
 
-# Liveness probe via the unauthenticated /api/v1/healthz endpoint. Uses
+# Liveness probe via the unauthenticated /cave-diver/api/v1/healthz endpoint. Uses
 # python's stdlib `urllib` rather than installing curl — keeps the
 # runtime image lean. Exit 1 on any non-200 (caught by the bare `except`),
 # which docker/k8s reads as unhealthy. K8s users typically configure
@@ -152,7 +153,7 @@ EXPOSE 8000
 # pick up image-defined probes via dockershim/podman compatibility.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request,sys,os; \
-        u='http://127.0.0.1:'+os.environ.get('CDV_PORT','8000')+'/api/v1/healthz'; \
+        u='http://127.0.0.1:'+os.environ.get('CDV_PORT','8000')+'/cave-diver/api/v1/healthz'; \
         sys.exit(0 if urllib.request.urlopen(u, timeout=4).status==200 else 1)" \
         || exit 1
 
@@ -161,6 +162,17 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # alongside the structured timing logs from `services/timing.py`.
 # `--worker-tmp-dir /dev/shm` sidesteps an old K8s perf cliff where
 # gunicorn's heartbeat file on a slow tmpfs caused worker timeouts.
+#
+# Concurrency model: `--workers 1` is a HARD requirement, not a tuning
+# knob — the stale-while-revalidate ticket store, the L1 caches, and the
+# revalidation thread pool all live in one process's memory (a poll must
+# reach the process that minted its ticket). Concurrency therefore comes
+# from THREADS, not workers: the `gthread` worker runs CDV_THREADS threads
+# in that single process, and the caches are lock-guarded
+# (`_BaseCacheStorage` in services/swr.py) for exactly this. The work is
+# I/O-bound (CAVE + GCS round-trips), so threads release the GIL during the
+# wait. Scale out with pods (CPU-based HPA), never with workers.
+#
 # `--timeout` defaults to 30s; bumped to CDV_TIMEOUT=120 because cold
 # CAVE round-trips on a heavily-connected neuron (synapse fetch ~5s
 # per direction + cell-type table fetch ~10-15s + soma table fetch
@@ -171,6 +183,8 @@ ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["sh", "-c", "exec gunicorn \
         --bind 0.0.0.0:${CDV_PORT} \
         --workers ${CDV_WORKERS} \
+        --worker-class gthread \
+        --threads ${CDV_THREADS} \
         --timeout ${CDV_TIMEOUT} \
         --worker-tmp-dir /dev/shm \
         --access-logfile - \

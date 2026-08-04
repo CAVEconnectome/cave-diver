@@ -25,6 +25,16 @@ npm run dev      # vite dev server
 npm run build    # tsc -b && vite build
 ```
 
+**Path prefix.** The app is served as a "local" CAVE service under a fixed
+`/cave-diver` prefix (it deploys at `<local-server-host>/cave-diver`,
+alongside the other path-mounted services). This is hardcoded — `URL_PREFIX`
+in `api/__init__.py` for the backend (API blueprint + SPA routes), and Vite
+`base` / router `basename` / `apiFetch` (all reading `import.meta.env.BASE_URL`)
+on the frontend. So locally the SPA is at `http://localhost:5173/cave-diver/`,
+the dev API at `http://localhost:5001/cave-diver/`, and health is
+`curl localhost:5001/cave-diver/api/v1/healthz`. The Vite dev proxy forwards
+`/cave-diver/api/*` to Flask.
+
 `CDV_DEV_AUTH_BYPASS=1` skips middle-auth-client so a local dev environment doesn't need a CAVE token in cookies; production must run without it. Datastack and aligned-volume YAMLs live in the top-level `config/` directory (`config/datastacks/`, `config/aligned_volumes/`) — bundled into the wheel via hatchling `force-include`, with `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR` for deployment overrides.
 
 ## Testing

@@ -1,0 +1,33 @@
+version: 1
+kind: connectivity
+id: l23-pyr-deep-dive
+title: "L2/3 pyramidal — depth + cell-type deep dive"
+summary: "A canonical L2/3 excitatory cell with cortical-depth and cell-type decorations loaded."
+full_text: >
+  Demonstrates the synapse-depth profile and a partner cell-type breakdown.
+  A good starting point for understanding the workspace's depth-aware analytics.
+pinned:
+  mv: 1718
+  root: "864691135492749415"
+decoration_tables:
+  - proofreading_status_and_strategy
+  - cell_type_multifeature_combo
+plots:
+  - id: depth-profile
+    summary_kind: synapse_depth_profile
+  - id: connectivity-spatial
+    bindings:
+      x: soma_x
+      y: soma_depth
+      hue: cell_type_multifeature_combo.cell_type
+      size: net_size_out
+  - id: output-histo
+    bindings:
+      x: cell_type_multifeature_combo.cell_type
+      weight: net_size_out
+    unfiltered: true
+  - id: input-histo
+    bindings:
+      x: cell_type_multifeature_combo.cell_type
+      weight: net_size_in
+cells: "proofreading_status_and_strategy.status_axon:eq:true"

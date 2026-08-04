@@ -88,7 +88,10 @@ export function Sidebar({ navigateToView, collapsed, onToggleCollapsed }: Sideba
         <>
           <div className="sidebar-header">
             <div className="sidebar-brand">
-              <img src="/cave-diver.svg" alt="" className="brand-mark" width="28" height="28" />
+              {/* public/ asset: prefix with BASE_URL so it resolves under
+                  the app's path prefix (Vite rewrites index.html, but not
+                  string literals in JS). BASE_URL ends in "/". */}
+              <img src={`${import.meta.env.BASE_URL}cave-diver.svg`} alt="" className="brand-mark" width="28" height="28" />
               <h1>CAVE Diver</h1>
             </div>
             <button

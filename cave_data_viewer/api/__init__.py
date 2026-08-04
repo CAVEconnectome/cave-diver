@@ -17,6 +17,14 @@ from .services.request_state import init_request_state
 from .services.timing import init_timing
 
 
+# The app is served as a "local" CAVE service under a fixed path prefix
+# (`<host>/cave-diver`), alongside the other path-mounted services. Every
+# route — the API blueprint and the SPA — lives under this prefix; the
+# frontend mirrors it via Vite `base` / router basename. Defined in one
+# place so the prefix is a single source of truth.
+URL_PREFIX = "/cave-diver"
+
+
 def create_app(config_overrides: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.json = NumpyJSONProvider(app)
@@ -24,7 +32,7 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     _wire_feature_tables_base_uri(app)
     CORS(
         app,
-        resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}},
+        resources={f"{URL_PREFIX}/api/*": {"origins": app.config["CORS_ORIGINS"]}},
         supports_credentials=True,
     )
     register_error_handlers(app)
@@ -41,7 +49,7 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     init_decoration_service(app)
     init_timing(app)
     init_request_state(app)
-    app.register_blueprint(api_bp, url_prefix="/api/v1")
+    app.register_blueprint(api_bp, url_prefix=f"{URL_PREFIX}/api/v1")
     _register_spa(app)
     return app
 
@@ -353,8 +361,8 @@ def _register_spa(app: Flask) -> None:
         resp.headers["Expires"] = "0"
         return resp
 
-    @app.route("/", defaults={"path": ""})
-    @app.route("/<path:path>")
+    @app.route(f"{URL_PREFIX}/", defaults={"path": ""})
+    @app.route(f"{URL_PREFIX}/<path:path>")
     def _serve_spa(path: str):
         # Static assets get streamed straight off disk, no auth gate.
         # SPA history routes (no matching file) flow through the

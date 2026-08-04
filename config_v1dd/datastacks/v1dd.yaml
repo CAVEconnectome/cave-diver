@@ -1,0 +1,91 @@
+# Datastack: v1dd
+#
+# Aligned volume: `v1dd`. Spatial transform + synapse-table
+# defaults come from `config/aligned_volumes/v1dd.yaml`.
+#
+# Reference: docs/setting-up-a-datastack.md (Section 1)
+# Schema:    cave_data_viewer/api/services/datastack_config.py::DatastackConfig
+
+# true = the SPA exposes "live" mode (latest CAVE state). Internal
+# / pre-release datastacks usually want this; public/release datastacks
+# should set false so users don't see unstable data.
+live_mode: true
+
+# Cache namespace alias. Use when this datastack describes the same
+# underlying data as another datastack (e.g. a public release of an
+# internal volume). Cache reads/writes redirect to the alias target;
+# CAVE calls still use *this* datastack name.
+#
+# cache_alias: minnie65_phase3_v1
+
+# ---- cell-id lookup -----------------------------------------------------
+# Cell ids (typically nucleus ids) are persistent identifiers that
+# survive proofreading splits/merges; root ids are not. The forward
+# direction (cell_id → current root_id) uses a materialized view; the
+# reverse direction walks one or more annotation tables. Omit all three
+# keys if the datastack has no cell-id concept — the SPA hides the
+# cell-id input automatically.
+#
+# Forward direction: name a CAVE resource and its kind. CAVE distinguishes
+# views from tables at the API level (the consuming code dispatches on
+# `kind`).
+cell_id_lookup:
+  kind: view                                          # or "table"
+  name: nucleus_detection_lookup_v1
+root_id_lookup_main_table: nucleus_detection_v0
+root_id_lookup_alt_tables:
+  - nucleus_alternative_points
+
+# ---- synapse-table override -------------------------------------------
+# Override individual fields of the aligned-volume's `synapse:` config.
+# Omitted fields inherit. Omit the whole block to inherit everything.
+# synapse:
+#   position_prefix: <ctr_pt|anchor_pt>     # aligned-volume default is usually ctr_pt
+#   aggregation_rules:
+#     median_size:
+#       column: size
+#       agg: median
+
+# ---- decoration warmup ------------------------------------------------
+# Periodic refresh of whole-decoration-table caches at the latest valid
+# mat version. Set `startup_delay_seconds` to a few minutes in
+# autoscaling deployments so pod scale-up doesn't thunder into CAVE.
+# decoration_warmup:
+#   enabled: true
+#   tables:
+#     - <CAVE CELL TYPE TABLE>
+#   warm_soma_table: true
+#   interval_seconds: 3600
+#   startup_delay_seconds: 180
+
+# ---- synapse warmup ----------------------------------------------------
+# Warm synapse caches for cells named by a proofreading-status table.
+# synapse_warmup:
+#   source:
+#     table: <PROOFREADING STATUS TABLE>
+#     root_id_column: pt_root_id
+#     filters: {status_axon: "eq:true"}
+#   max_cells: 2000
+#   parallel_workers: 8
+
+# ---- feature explorer -------------------------------------------------
+# Enable /explore for this datastack. The embedding catalog lives at
+# <CDV_FEATURE_TABLES_BASE_URI>/feature_tables/<datastack>/ — new
+# feature tables are added by dropping a (parquet, yaml) pair under that
+# subdir; no datastack YAML edit and no service redeploy.
+#
+# `cell_id_source_table` names the CAVE table whose row ids the
+# feature_tables' id_column references. Optional fallback — per-FT YAMLs
+# can override.
+feature_explorer:
+  enabled: false
+  cell_id_source_table: nucleus_detection_v0
+
+# ---- LTS marker (NOT in this file) ------------------------------------
+# Examples are filtered against `<ds>-longlived-versions.json` in the
+# GCS cache bucket:
+#     gs://<CDV_GCS_CACHE_BUCKET>/<CDV_GCS_CACHE_PREFIX>info/v1dd-longlived-versions.json
+# Minimal shape:
+#     {"longlived_versions": [<mv-int>, ...]}
+# Without this file, all examples for this datastack are hidden behind
+# the "no LTS published" empty state.

@@ -1,0 +1,45 @@
+# minnie65_phase3_v1 is an internal working datastack — live mode is enabled
+# so operators can inspect in-progress proofreading state.
+live_mode: true
+
+# Cell-id lookup. Pattern lifted from ceesem/cortical-tools (microns_public.py):
+# the lookup view maps cell_id (== row id in the nucleus table) to a stable
+# supervoxel + root, and the main / alt tables answer the reverse direction
+# for every persistent id in the dataset, including ones broken across edits.
+cell_id_lookup:
+  kind: view
+  name: nucleus_detection_lookup_v1
+root_id_lookup_main_table: nucleus_detection_v0
+root_id_lookup_alt_tables:
+  - nucleus_alternative_points
+
+# Spatial config (transform, depth_range, layer_boundaries) AND synapse-table
+# conventions (column projection, aggregation rules) for this datastack live
+# in `config/aligned_volumes/minnie65_phase3.yaml` — keyed by aligned_volume
+# rather than datastack so every proofreading version of the same volume
+# (public release, internal v1, future versions) shares one coordinate system
+# and one set of synapse columns. To override a synapse field for this
+# specific datastack, drop a `synapse:` block here; field-level overrides
+# inherit unspecified fields from the aligned_volume defaults.
+
+# Periodic decoration-cache warming. Off by default (`enabled: false`).
+# Each fire resolves "latest valid mat_version" against CAVE and writes the
+# refreshed table into the SwrCache keyed by that version.
+#
+# In production set CDV_WARMUP_AUTH_TOKEN to a CAVE service token; locally
+# CAVEclient falls back to ~/.cloudvolume/secrets/cave-secret.json.
+#
+# `startup_delay_seconds` matters in autoscaling deployments: when K8s spins
+# up new pods the warmer should NOT immediately hit CAVE — wait a few minutes
+# so a scaling burst doesn't multiplex into a thundering herd.
+decoration_warmup:
+  enabled: false
+  tables:
+    - aibs_metamodel_celltypes_v661
+  warm_soma_table: true
+  interval_seconds: 3600       # one hour
+  startup_delay_seconds: 180   # three minutes
+
+feature_explorer:
+  enabled: true
+  cell_id_source_table: nucleus_detection_v0

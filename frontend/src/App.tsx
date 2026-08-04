@@ -22,6 +22,9 @@ export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter
+        // App is served under a path prefix (BASE_URL, e.g. "/cave-diver/").
+        // react-router wants a basename without a trailing slash.
+        basename={import.meta.env.BASE_URL.replace(/\/$/, "") || "/"}
         future={{
           v7_startTransition: true,
           v7_relativeSplatPath: true,

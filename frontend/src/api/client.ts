@@ -26,7 +26,11 @@ interface RequestOptions {
 
 export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
-  let url = path;
+  // The app is served under a path prefix (BASE_URL, e.g. "/cave-diver/").
+  // Call sites pass root-relative paths like "/api/v1/..."; prepend the
+  // prefix here so the prefix lives in exactly one place. BASE_URL always
+  // ends in "/", so strip it before joining to avoid a double slash.
+  let url = import.meta.env.BASE_URL.replace(/\/$/, "") + path;
   if (opts.query) {
     const search = new URLSearchParams();
     for (const [k, v] of Object.entries(opts.query)) {

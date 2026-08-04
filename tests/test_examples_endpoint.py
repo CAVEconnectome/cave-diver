@@ -9,6 +9,12 @@ from __future__ import annotations
 
 import pytest
 
+from cave_data_viewer.api import URL_PREFIX
+
+# All routes are mounted under the service path prefix; build request paths
+# from the single source of truth so a prefix change stays one-line.
+API = f"{URL_PREFIX}/api/v1"
+
 
 class FakeRegistry:
     def __init__(
@@ -67,7 +73,7 @@ def app_with_registry(app, monkeypatch):
 
 
 def test_lists_only_lts_examples(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples?ds=ds_x")
+    resp = client.get(f"{API}/examples?ds=ds_x")
     assert resp.status_code == 200
     body = resp.get_json()
     assert [it["id"] for it in body["items"]] == ["in-lts"]
@@ -75,35 +81,35 @@ def test_lists_only_lts_examples(app_with_registry, client) -> None:
 
 
 def test_filter_by_kind(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples?ds=ds_x&kind=connectivity")
+    resp = client.get(f"{API}/examples?ds=ds_x&kind=connectivity")
     assert resp.status_code == 200
     assert resp.get_json()["items"] == []
 
 
 def test_list_strips_selection_payload(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples?ds=ds_x")
+    resp = client.get(f"{API}/examples?ds=ds_x")
     item = resp.get_json()["items"][0]
     assert "selection" not in item.get("explorer", {})
 
 
 def test_get_full_payload_includes_selection(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples/ds_x/in-lts")
+    resp = client.get(f"{API}/examples/ds_x/in-lts")
     assert resp.status_code == 200
     assert resp.get_json()["explorer"]["selection"] == ["1"]
 
 
 def test_get_lts_retired_returns_410(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples/ds_x/out-of-lts")
+    resp = client.get(f"{API}/examples/ds_x/out-of-lts")
     assert resp.status_code == 410
 
 
 def test_get_unknown_returns_404(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples/ds_x/nope")
+    resp = client.get(f"{API}/examples/ds_x/nope")
     assert resp.status_code == 404
 
 
 def test_unknown_datastack_empty_list(app_with_registry, client) -> None:
-    resp = client.get("/api/v1/examples?ds=unknown")
+    resp = client.get(f"{API}/examples?ds=unknown")
     assert resp.status_code == 200
     assert resp.get_json() == {"items": [], "hidden_count": 0}
 
@@ -119,7 +125,7 @@ def test_get_asset_returns_file(app_with_registry, client, tmp_path, monkeypatch
         lambda ds, filename: asset if filename == "thumb.png" else None,
     )
 
-    resp = client.get("/api/v1/examples/ds_x/_assets/thumb.png")
+    resp = client.get(f"{API}/examples/ds_x/_assets/thumb.png")
     assert resp.status_code == 200
     assert resp.headers.get("Content-Type", "").startswith("image/png")
     assert resp.data.startswith(b"\x89PNG")
@@ -127,5 +133,5 @@ def test_get_asset_returns_file(app_with_registry, client, tmp_path, monkeypatch
 
 def test_get_asset_missing_returns_404(app_with_registry, client) -> None:
     """Asset endpoint returns 404 when registry says no such asset."""
-    resp = client.get("/api/v1/examples/ds_x/_assets/missing.png")
+    resp = client.get(f"{API}/examples/ds_x/_assets/missing.png")
     assert resp.status_code == 404
