@@ -755,12 +755,14 @@ export interface EmbeddingSizeBlock {
 /** Scatter (universe) payload for one embedding view. */
 export interface EmbeddingScatterResponse {
   cell_ids: string[];
-  /** Parallel per-row datastack tag. Single-ds manifests emit a uniform
-   *  array (every value equals the request's ds); multi-ds manifests
-   *  (phase 2) diverge per row. The SPA reads this when routing
-   *  cross-nav or coloring by source dataset; phase-1 readers can ignore
-   *  it since every entry equals the workspace's active ds. */
-  source_ds?: string[];
+  /** Per-row datastack tag, dictionary-encoded: `source_ds_values` is
+   *  the distinct set and `source_ds_codes[i]` indexes into it for row
+   *  `i`. Single-ds manifests therefore ship one string plus a run of
+   *  zeros instead of one string per cell; multi-ds manifests (phase 2)
+   *  carry several. Read this when routing cross-nav or coloring by
+   *  source dataset. */
+  source_ds_values?: string[];
+  source_ds_codes?: number[];
   /** Per-point x and y values. Nullable because a parquet column
    *  (e.g. a subset-embedding axis) may be null for cells outside the
    *  subset; the scatter drops those points. */

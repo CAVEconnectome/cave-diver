@@ -339,39 +339,44 @@ def get_matrix(
     )
     key = embedding_matrix_cache_key(cache_ds, ft.id, digest)
 
-    cache = get_embedding_matrix_cache()
-    if cache is not None:
-        t0 = time.perf_counter()
-        hit = cache.get(key)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if hit is not None:
-            value, _ = hit
-            # Use the `_l1_hit` suffix convention so this rolls up
-            # alongside synapse / decoration L1 hits in the request
-            # log's cache classification.
-            record_stage("embedding_matrix_l1_hit", elapsed_ms)
-            logger.debug(
-                "embedding_matrix cache hit ds=%s ft=%s in %.1fms",
-                cache_ds, ft.id, elapsed_ms,
+    def _build():
+        with timer("embedding_matrix_build"):
+            t_build = time.perf_counter()
+            matrix = build_matrix(
+                df,
+                id_column=ft.id_column,
+                feature_columns=cols,
+                scaling=scaling,
+                clip_percentiles=clip_percentiles,
             )
-            return value
+            build_ms = (time.perf_counter() - t_build) * 1000.0
+            logger.info(
+                "built embedding_matrix ds=%s ft=%s n=%d k_features=%d in %.1fms",
+                cache_ds, ft.id, len(matrix.cell_ids), len(cols), build_ms,
+            )
+        return matrix
 
-    with timer("embedding_matrix_build"):
-        t0 = time.perf_counter()
-        matrix = build_matrix(
-            df,
-            id_column=ft.id_column,
-            feature_columns=cols,
-            scaling=scaling,
-            clip_percentiles=clip_percentiles,
+    cache = get_embedding_matrix_cache()
+    if cache is None:
+        return _build()
+
+    # Single-flighted: standardizing 100k × k floats is both slow enough
+    # to overlap under load and allocation-heavy enough that N concurrent
+    # duplicate builds are a memory problem, not just wasted CPU.
+    t0 = time.perf_counter()
+    matrix, layer = cache.get_or_fetch_with_layer(key, _build)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if layer == "l1":
+        # Use the `_l1_hit` suffix convention so this rolls up alongside
+        # synapse / decoration L1 hits in the request log's cache
+        # classification.
+        record_stage("embedding_matrix_l1_hit", elapsed_ms)
+        logger.debug(
+            "embedding_matrix cache hit ds=%s ft=%s in %.1fms",
+            cache_ds, ft.id, elapsed_ms,
         )
-        build_ms = (time.perf_counter() - t0) * 1000.0
-        logger.info(
-            "built embedding_matrix ds=%s ft=%s n=%d k_features=%d in %.1fms",
-            cache_ds, ft.id, len(matrix.cell_ids), len(cols), build_ms,
-        )
-    if cache is not None:
-        cache.set(key, matrix)
+    elif layer == "wait":
+        record_stage("embedding_matrix_single_flight_wait", elapsed_ms)
     return matrix
 
 

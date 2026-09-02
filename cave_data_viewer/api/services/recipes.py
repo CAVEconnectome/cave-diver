@@ -36,7 +36,7 @@ backstop, and the per-(user, ds) count cap is the primary quota.
 Object layout: `<CDV_GCS_CACHE_PREFIX>userdata/<user_id>/<ds>/<id>.yaml`.
 One file per recipe so two-tab saves don't race and DELETE is a single
 GCS call. The prefix lives outside the bucket's lifecycle-rule scope (see
-scripts/setup_local_cache_bucket.sh) so user data is never aged out.
+scripts/dev/setup_local_cache_bucket.sh) so user data is never aged out.
 
 Versioning contract
 -------------------
@@ -120,7 +120,12 @@ _FIELD_LIMITS: dict[str, int | tuple[int, int]] = {
     "description": 10_000,
     # --- connectivity top-level ---
     "cells": 1_000,
-    "decoration_tables": (50, 200),
+    # Mirrors what `/connectivity` will actually accept
+    # (`endpoints/connectivity.py::_MAX_DECORATION_TABLES` = 16, and
+    # `_TABLE_NAME_RE`'s 128-char ceiling). A storage cap looser than the
+    # request cap only lets a user save a recipe that fails 422 the
+    # moment they apply it.
+    "decoration_tables": (16, 128),
     "plots": (200, 0),  # 0 = don't check entry shape (plots are dicts)
     "hide": (500, 200),
     "show": (500, 200),
@@ -146,7 +151,7 @@ _EXPLORER_FIELD_LIMITS: dict[str, int | tuple[int, int]] = {
     "cmap": 64,
     "growth_space": 64,
     "growth_reduction": 64,
-    "decoration_tables": (50, 200),
+    "decoration_tables": (16, 128),
     "sel_filters": (200, 200),
     "growth_features": (500, 200),
     "selection": (100_000, 32),

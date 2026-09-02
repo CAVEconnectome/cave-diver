@@ -5,7 +5,11 @@ from flask import Blueprint, current_app, jsonify, request
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import raise_upstream_or_502, request_client_or_401
+from ._helpers import (
+    mat_version_arg_or_422,
+    raise_upstream_or_502,
+    request_client_or_401,
+)
 from ..services.cache_accessors import get_table_meta_cache
 from ..services.datastack_config import (
     cached_datastack_info,
@@ -150,13 +154,17 @@ def _fetch_view_metadata(
 @auth_required
 def tables(ds: str):
     cache = get_table_meta_cache()
-    mv_raw = request.args.get("mat_version") or None
+    # Parse once, up front: `?mat_version=v661` used to reach the bare
+    # `int(mv_raw)` calls below (cache key, and the non-live branch) and
+    # escape as a 500. `mat_version_arg_or_422` yields the
+    # int / "live" / None tri-state or a 422 `invalid_mat_version`.
+    mv_raw = mat_version_arg_or_422()
     live_mode = is_live(mv_raw)
     # Cache key uses the literal request mode ("live" or the integer version)
     # so live and v<N> stay separate cache entries — the response payload
     # mirrors the requested `mat_version` field and we don't want one to
     # poison the other even when their internal table set is the same.
-    cache_key = hashkey("tables_and_views", ds, "live" if live_mode else int(mv_raw))
+    cache_key = hashkey("tables_and_views", ds, "live" if live_mode else mv_raw)
     hit = cache.get(cache_key)
     if hit is not None:
         return jsonify(hit[0])
@@ -186,7 +194,8 @@ def tables(ds: str):
             )
         client.materialize.version = effective_version
     else:
-        effective_version = int(mv_raw)
+        # Already an int — `mat_version_arg_or_422` did the coercion.
+        effective_version = mv_raw
 
     try:
         table_names = client.materialize.get_tables()

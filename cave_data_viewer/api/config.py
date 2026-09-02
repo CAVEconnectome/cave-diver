@@ -87,8 +87,14 @@ _DEFAULTS = {
     # unbounded upload from being buffered into a worker thread.
     "MAX_CONTENT_LENGTH_BYTES": 16 * 1024 * 1024,
     # Per-direction partner ceiling on /connectivity. See
-    # `services/neuron.py::_apply_partner_cap`.
-    "MAX_PARTNERS": 5000,
+    # `services/neuron.py::_apply_partner_cap`. Partner count is
+    # data-derived, not caller-controlled, so this is a response-size /
+    # client-memory budget rather than an abuse limit. 20000 sits above
+    # the realistic range for well-proofread cortical cells (several
+    # thousand to low tens of thousands of input partners, mostly a
+    # single-synapse tail) so ordinary cells are never truncated and
+    # count-based analyses are not silently biased.
+    "MAX_PARTNERS": 20000,
 }
 
 

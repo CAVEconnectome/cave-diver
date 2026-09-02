@@ -42,14 +42,16 @@ dependencies = [
     # dev pays no auth/network cost. Top-level dep so a configured
     # deployment doesn't have to install an extra.
     "google-cloud-storage>=2.14,<4",
+    # L2 cache serialization (services/l2_codec.py) and the feature-explorer
+    # parquet reads. Direct dependency, not a pandas extra: we call
+    # `pyarrow.parquet` ourselves, so the version floor is ours to state.
+    "pyarrow>=15,<25",
     # Note: `requests` is needed transitively (caveclient / nglui /
     # middle-auth-client all pull it) but isn't listed here directly —
     # nothing in our source imports it. `dfbridge`, `loguru`, `orjson`
     # were removed; none were imported in the codebase and none are
     # transitively required. `cloud-volume` / `cloud-files` were similarly
-    # removed: nothing in our source imports them, and the
-    # `~/.cloudvolume/secrets/cave-secret.json` path convention is read
-    # directly by caveclient — it doesn't require the cloud-volume package.
+    # removed: nothing in our source imports them.
 ]
 
 [project.scripts]

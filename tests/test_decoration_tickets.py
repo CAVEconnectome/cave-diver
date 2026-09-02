@@ -327,3 +327,92 @@ def test_poll_never_falls_through_to_l2(service):
     )
     assert service.poll_ticket(ticket)["status"] == "in_flight"
     assert reads == []
+
+
+# --- stats / cold-path single-flight -------------------------------------------
+
+
+def test_stats_reports_the_live_ticket_count(service):
+    assert service.stats() == {"tickets": 0}
+    _mint(service, served={1: {"num_soma": 1}}, soma_served_at=time.time() - 5)
+    _mint(service, served={2: {"num_soma": 2}}, soma_served_at=time.time() - 5)
+    assert service.stats() == {"tickets": 2}
+
+
+def test_load_cold_collapses_concurrent_misses_to_one_fetch(service, monkeypatch):
+    """A cold pod under load used to run one full CAVE snapshot query per
+    concurrent request for the same table."""
+    import cave_data_viewer.api.services.decoration as decoration_mod
+
+    calls: list = []
+    lock = threading.Lock()
+
+    def _slow_fetch(client, table, mat_version, **kwargs):
+        with lock:
+            calls.append(table)
+        time.sleep(0.05)
+        return {1: {"cell_type": "pyr"}}
+
+    monkeypatch.setattr(decoration_mod, "_fetch_decoration_table", _slow_fetch)
+
+    barrier = threading.Barrier(8)
+    results: list = []
+
+    def _worker():
+        barrier.wait(timeout=5)
+        results.append(
+            service.load_cold(
+                kind="table",
+                ds="ds_x",
+                mat_version=1764,
+                table="cell_types",
+                client=object(),
+            )
+        )
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert calls == ["cell_types"], "one leader, one CAVE query"
+    assert results == [{1: {"cell_type": "pyr"}}] * 8
+    # The value was stored through the normal `set` path.
+    assert service.cache_for("table", live=False).get(
+        _cache_key("ds_x", 1764, "cell_types")
+    )[0] == {1: {"cell_type": "pyr"}}
+
+
+def test_refresh_cache_still_overwrites_a_warm_entry(service, monkeypatch):
+    """`refresh_cache` is the revalidation writer — it must NOT be
+    single-flighted against the existing (stale but servable) value, or a
+    background refresh would refresh nothing."""
+    import cave_data_viewer.api.services.decoration as decoration_mod
+
+    version = {"n": 0}
+
+    def _fetch(client, table, mat_version, **kwargs):
+        version["n"] += 1
+        return {1: {"cell_type": f"v{version['n']}"}}
+
+    monkeypatch.setattr(decoration_mod, "_fetch_decoration_table", _fetch)
+
+    first = service.load_cold(
+        kind="table", ds="ds_x", mat_version=1764,
+        table="cell_types", client=object(),
+    )
+    assert first == {1: {"cell_type": "v1"}}
+    # A second cold load is a hit — no refetch.
+    assert service.load_cold(
+        kind="table", ds="ds_x", mat_version=1764,
+        table="cell_types", client=object(),
+    ) == {1: {"cell_type": "v1"}}
+    # But refresh_cache re-queries and replaces.
+    assert service.refresh_cache(
+        kind="table", ds="ds_x", mat_version=1764,
+        table="cell_types", client=object(),
+    ) == {1: {"cell_type": "v2"}}
+    assert service.cache_for("table", live=False).get(
+        _cache_key("ds_x", 1764, "cell_types")
+    )[0] == {1: {"cell_type": "v2"}}

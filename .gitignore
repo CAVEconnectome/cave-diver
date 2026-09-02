@@ -140,8 +140,12 @@ dmypy.json
 cython_debug/
 .vscode
 
-# Local-only dev scripts (e.g. `run-docker.sh` with full env)
-scripts/dev/
+# Local-only dev scripts (e.g. `run-docker.sh` with full env). A few
+# files in there are generic and documented, so they are tracked.
+scripts/dev/*
+!scripts/dev/README.md
+!scripts/dev/lifecycle.example.json
+!scripts/dev/setup_local_cache_bucket.sh
 
 # Feature Explorer sample data at the repo root (~30MB parquet). Real
 # data lives in GCS; this file is for local dev only.

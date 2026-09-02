@@ -1,7 +1,9 @@
+import re
 from typing import Any
 
 import pandas as pd
 
+from ..errors import ApiError
 from .keys import is_live
 from .query_runner import run_query
 
@@ -49,6 +51,123 @@ _RANGE_SUFFIXES: dict[str, str] = {
     "__lte": "<=",
 }
 
+# A filter key becomes a column name on the attrs-generated filter class
+# `client.materialize.tables[name](**kwargs)` builds, so it has to look
+# like a Python identifier. 64 chars is well past any real CAVE column
+# name and keeps a pathological query string out of the error text.
+_FILTER_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+# Static baseline of names that must never be forwarded as a filter.
+#
+# Two families:
+#
+# 1. `caveclient` query kwargs — the parameters of
+#    `MaterializationClient.query_table` / `.live_live_query`, which are
+#    what `TableQuery.rows` eventually spreads into `qf.query()` /
+#    `qf.live_query()`. A URL param sharing one of these names lands as a
+#    duplicate keyword or silently overrides a value this service is
+#    responsible for (pagination, resolution, the live timestamp).
+# 2. The attrs meta-fields `make_class_vals` puts on the filter class
+#    (`_base_table`, `_reference_table`); they are `init=False`, so
+#    passing them is an immediate `TypeError`.
+#
+# The set is unioned with the *installed* caveclient's real signatures at
+# import (see `_cave_query_kwargs`) so a caveclient that grows a new
+# parameter is covered without a code change here; the baseline is what
+# survives if that introspection ever fails.
+_CAVE_QUERY_KWARG_BASELINE = frozenset(
+    {
+        "table",
+        "timestamp",
+        "joins",
+        "suffixes",
+        "filter_in_dict",
+        "filter_out_dict",
+        "filter_equal_dict",
+        "filter_greater_dict",
+        "filter_less_dict",
+        "filter_greater_equal_dict",
+        "filter_less_equal_dict",
+        "filter_spatial_dict",
+        "filter_regex_dict",
+        "select_columns",
+        "offset",
+        "limit",
+        "datastack_name",
+        "return_df",
+        "split_positions",
+        "materialization_version",
+        "metadata",
+        "merge_reference",
+        "desired_resolution",
+        "get_counts",
+        "random_sample",
+        "log_warning",
+        "allow_missing_lookups",
+        "allow_invalid_root_ids",
+        "_base_table",
+        "_reference_table",
+    }
+)
+
+
+def _cave_query_kwargs() -> frozenset[str]:
+    """Baseline ∪ the installed caveclient's actual query signatures.
+
+    Introspection is best-effort: `caveclient` moves ahead of the pinned
+    version (see CLAUDE.md), so reading the real signatures keeps the
+    guard current, while the union with the baseline means an import or
+    signature change can only ever *widen* the reserved set, never open a
+    hole in it.
+    """
+    names = set(_CAVE_QUERY_KWARG_BASELINE)
+    try:
+        import inspect
+
+        from caveclient.materializationengine import MaterializationClient
+
+        for method_name in ("query_table", "live_live_query", "query_view"):
+            method = getattr(MaterializationClient, method_name, None)
+            if method is None:
+                continue
+            for param in inspect.signature(method).parameters.values():
+                if param.name != "self":
+                    names.add(param.name)
+    except Exception:  # pragma: no cover - defensive, see docstring
+        pass
+    return frozenset(names)
+
+
+_RESERVED_FILTER_KEYS = _cave_query_kwargs()
+
+
+def _validate_filter_key(key: str, raw_param: str) -> None:
+    """Reject a filter key that can't be a CAVE column name.
+
+    Without this, `parse_filters` forwarded *every* non-reserved query
+    param straight into `client.materialize.tables[name](**filters)`. A
+    param that happened to share a caveclient keyword (`?limit=`-style
+    collisions, `?desired_resolution=`, `?timestamp=`) surfaced as a
+    `TypeError` deep in caveclient and was relayed to the caller as a
+    502 `cave_upstream` — "CAVE is broken" for what is a request bug.
+    """
+    if not _FILTER_KEY_PATTERN.match(key):
+        raise ApiError(
+            422,
+            "invalid_filter",
+            f"filter name {raw_param!r} is not a valid column name",
+            hint="Column names must match [A-Za-z_][A-Za-z0-9_]* and be at "
+            "most 64 characters.",
+        )
+    if key in _RESERVED_FILTER_KEYS:
+        raise ApiError(
+            422,
+            "invalid_filter",
+            f"filter name {key!r} is reserved by the query layer and cannot "
+            "be used as a column filter",
+            hint=f"Reserved names: {', '.join(sorted(_RESERVED_FILTER_KEYS))}",
+        )
+
 
 def parse_filters(query_args: dict[str, str]) -> dict[str, Any]:
     """Build a CAVE filter kwargs dict from URL query params.
@@ -65,6 +184,12 @@ def parse_filters(query_args: dict[str, str]) -> dict[str, Any]:
     Reserved params (`offset`, `limit`, `mat_version`, `is_view`,
     `select_columns`, `split_positions`) are passed through unchanged to
     the request handler — they're for the endpoint, not for CAVE.
+
+    Every remaining key is checked by :func:`_validate_filter_key` before
+    it becomes a CAVE kwarg; anything that isn't shaped like a column
+    name, or that collides with a caveclient query parameter, raises
+    ``ApiError(422, "invalid_filter")`` here rather than a 502 from the
+    depths of caveclient.
     """
     filters: dict[str, Any] = {}
     range_buckets: dict[str, dict[str, Any]] = {}
@@ -81,8 +206,12 @@ def parse_filters(query_args: dict[str, str]) -> dict[str, Any]:
             col = key[: -len(sfx)]
             if not col:
                 continue
+            # Validate the *stripped* column name: `?limit__gt=5` is the
+            # same collision as `?limit=5`, one suffix removed.
+            _validate_filter_key(col, key)
             range_buckets.setdefault(col, {})[op] = _coerce(raw)
             continue
+        _validate_filter_key(key, key)
         # Plain equality / IN.
         if "," in raw:
             filters[key] = [_coerce(part) for part in raw.split(",") if part.strip()]

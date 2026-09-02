@@ -117,7 +117,60 @@ def _walk_annotation(annotation: Any, value: Any, source: Path) -> None:
 # `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR` overrides.
 # Missing directories are silently skipped, so an empty deployment is
 # a valid state (the datastack picker just renders empty).
+#
+# `parents[3]` is the repository root for a *source* checkout
+# (`<repo>/cave_data_viewer/api/services/datastack_config.py`). In a wheel
+# install the same expression resolves to `<site-packages>/config`, which
+# is not ours and may belong to some unrelated distribution. So the
+# constant is only ever consumed through :func:`_repo_root_config_dir`,
+# which requires the directory to exist *and* to carry a `datastacks/`
+# subdirectory before treating it as a config root. Everything else goes
+# through `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR`.
 _REPO_ROOT_CONFIG = Path(__file__).resolve().parents[3] / "config"
+
+
+def _repo_root_config_dir() -> Path | None:
+    """`_REPO_ROOT_CONFIG` when it is plausibly *this* project's config
+    bundle, else ``None``.
+
+    The "plausibly ours" test is the presence of a `datastacks/`
+    subdirectory: a source checkout (or the Docker `/app/config`
+    bind-mount) has one; a stray `site-packages/config` directory left by
+    another distribution does not.
+    """
+    if not _REPO_ROOT_CONFIG.is_dir():
+        return None
+    if not (_REPO_ROOT_CONFIG / "datastacks").is_dir():
+        return None
+    return _REPO_ROOT_CONFIG
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge `override` onto `base`, returning a new dict.
+
+    Merge rules, applied per key:
+
+    - both sides are mappings → merge recursively (so a partial override
+      such as ``synapse: {position_prefix: anchor_pt}`` keeps the base's
+      ``columns`` / ``aggregation_rules``);
+    - anything else → the override's value replaces the base's outright.
+      In particular **lists are replaced, never concatenated** — an
+      override that sets ``synapse.columns`` states the whole projection,
+      and an override that sets ``root_id_lookup_alt_tables: []``
+      genuinely clears the list.
+
+    An explicit ``null`` in the override is a value like any other and
+    replaces the base entry (YAML ``synapse: ~`` means "no per-datastack
+    synapse block", not "inherit").
+    """
+    merged = dict(base)
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(existing, value)
+        else:
+            merged[key] = value
+    return merged
 
 
 # Schema-level default for `SynapseConfig.columns`. Limited to fields that
@@ -637,22 +690,61 @@ def _validate_tour_ids(cfg: DatastackConfig, datastack: str) -> None:
     """
 
 
-def load_datastack_config(datastack: str) -> DatastackConfig:
-    """Resolve `<datastack>.yaml`. `<_REPO_ROOT_CONFIG>/datastacks/` is
-    always checked (the dev source / the Docker bind-mount target);
-    `CDV_DATASTACK_CONFIG_DIR` is checked last and wins on conflict,
-    letting operators layer deployment-specific overrides on top.
-    Datastacks with no YAML in either location fall back to schema
-    defaults.
+def datastack_config_dirs() -> list[Path]:
+    """Directories searched for `<datastack>.yaml`, in precedence order
+    (later wins).
 
-    Cached per `(<source>.yaml mtime, override.yaml mtime)`, so editing a
-    YAML in dev invalidates the entry on the next request — no server
-    restart.
+    The repo-root `config/datastacks/` comes first and only when
+    :func:`_repo_root_config_dir` accepts it (source checkouts and the
+    Docker `/app/config` bind-mount). `CDV_DATASTACK_CONFIG_DIR` — which
+    points *directly at the directory holding the YAML files*, not at its
+    parent bundle — is appended last so a deployment override layers on
+    top of whatever the image ships.
     """
+    dirs: list[Path] = []
+    repo_root = _repo_root_config_dir()
+    if repo_root is not None:
+        dirs.append(repo_root / "datastacks")
     extra_dir = current_app.config.get("DATASTACK_CONFIG_DIR")
-    paths = [_REPO_ROOT_CONFIG / "datastacks" / f"{datastack}.yaml"]
     if extra_dir:
-        paths.append(Path(extra_dir) / f"{datastack}.yaml")
+        dirs.append(Path(extra_dir))
+    return dirs
+
+
+def aligned_volume_config_dirs() -> list[Path]:
+    """Directories searched for `<aligned_volume>.yaml`, in precedence
+    order (later wins). Mirrors :func:`datastack_config_dirs`;
+    `CDV_ALIGNED_VOLUME_CONFIG_DIR` points directly at the directory
+    holding the YAML files."""
+    dirs: list[Path] = []
+    repo_root = _repo_root_config_dir()
+    if repo_root is not None:
+        dirs.append(repo_root / "aligned_volumes")
+    extra_dir = current_app.config.get("ALIGNED_VOLUME_CONFIG_DIR")
+    if extra_dir:
+        dirs.append(Path(extra_dir))
+    return dirs
+
+
+def load_datastack_config(datastack: str) -> DatastackConfig:
+    """Resolve `<datastack>.yaml` across every directory
+    :func:`datastack_config_dirs` reports.
+
+    **Overrides merge, they do not replace.** The YAML *documents* are
+    deep-merged in path order (see :func:`_deep_merge`: later wins per
+    key, nested mappings merge recursively, lists replace) and the merged
+    document is validated once. So a deployment override that sets only
+    ``live_mode: false`` keeps every other field the base YAML declared,
+    and one that sets only ``synapse: {position_prefix: anchor_pt}``
+    keeps the base's ``synapse.columns``.
+
+    Datastacks with no YAML in any location fall back to schema defaults.
+
+    Cached per `(<path>.yaml mtime, ...)` across every candidate path, so
+    editing a YAML in dev invalidates the entry on the next request — no
+    server restart.
+    """
+    paths = [d / f"{datastack}.yaml" for d in datastack_config_dirs()]
 
     signature = _yaml_signature(paths)
     cache = _require_config_cache("dcv_datastack_config_cache")
@@ -662,25 +754,24 @@ def load_datastack_config(datastack: str) -> DatastackConfig:
         if cached_signature == signature:
             return cached_cfg
 
-    cfg = DatastackConfig()
+    merged: dict[str, Any] = {}
     for path in paths:
         if path.is_file():
             data: dict[str, Any] = yaml.safe_load(path.read_text()) or {}
             _warn_unknown_fields(DatastackConfig, data, path)
-            cfg = DatastackConfig.model_validate(data)
+            merged = _deep_merge(merged, data)
+    cfg = DatastackConfig.model_validate(merged)
     _validate_tour_ids(cfg, datastack)
     cache.set(datastack, (cfg, signature))
     return cfg
 
 
 def list_configured_datastacks() -> list[str]:
-    """Names of every datastack that has a YAML in either of the two
-    config locations searched by :func:`load_datastack_config` —
-    `<_REPO_ROOT_CONFIG>/datastacks/` (the dev / bind-mount source) and
-    the operator override `CDV_DATASTACK_CONFIG_DIR`. The override dir
-    wins on conflict for *config content*; here it's strictly additive
-    — the union of stems across both locations is what the SPA's
-    picker offers.
+    """Names of every datastack that has a YAML in any of the config
+    locations searched by :func:`load_datastack_config` — see
+    :func:`datastack_config_dirs`. The override dir merges on conflict
+    for *config content*; here it's strictly additive — the union of
+    stems across every location is what the SPA's picker offers.
 
     Returns a sorted list of unique datastack names with no caching: the
     operation is one `Path.iterdir()` per directory and runs at most once
@@ -688,11 +779,7 @@ def list_configured_datastacks() -> list[str]:
     times per session.
     """
     names: set[str] = set()
-    candidate_dirs: list[Path] = [_REPO_ROOT_CONFIG / "datastacks"]
-    extra_dir = current_app.config.get("DATASTACK_CONFIG_DIR")
-    if extra_dir:
-        candidate_dirs.append(Path(extra_dir))
-    for directory in candidate_dirs:
+    for directory in datastack_config_dirs():
         if not directory.is_dir():
             continue
         for entry in directory.iterdir():
@@ -717,12 +804,14 @@ def clear_datastack_config_cache() -> None:
 
 
 def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfig:
-    """Resolve `aligned_volumes/<aligned_volume>.yaml`. Same lookup
-    pattern as `load_datastack_config`: `<_REPO_ROOT_CONFIG>/aligned_volumes/`
-    is checked first, `CDV_ALIGNED_VOLUME_CONFIG_DIR` last and wins on
-    conflict.
+    """Resolve `aligned_volumes/<aligned_volume>.yaml`. Same lookup and
+    **same deep-merge semantics** as :func:`load_datastack_config`: every
+    directory in :func:`aligned_volume_config_dirs` is read, the YAML
+    documents are deep-merged in path order (later wins per key, nested
+    mappings merge, lists replace), and the merged document is validated
+    once.
 
-    Aligned volumes with no YAML in either location fall back to schema
+    Aligned volumes with no YAML in any location fall back to schema
     defaults — i.e. no transform, no depth axis, no layer guides. That's the
     right behavior for any volume the deployment hasn't characterized yet
     (typical for non-cortex datasets), so callers don't have to special-case
@@ -731,10 +820,7 @@ def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfi
     if not aligned_volume:
         return AlignedVolumeConfig()
 
-    extra_dir = current_app.config.get("ALIGNED_VOLUME_CONFIG_DIR")
-    paths = [_REPO_ROOT_CONFIG / "aligned_volumes" / f"{aligned_volume}.yaml"]
-    if extra_dir:
-        paths.append(Path(extra_dir) / f"{aligned_volume}.yaml")
+    paths = [d / f"{aligned_volume}.yaml" for d in aligned_volume_config_dirs()]
 
     signature = _yaml_signature(paths)
     cache = _require_config_cache("dcv_aligned_volume_config_cache")
@@ -744,14 +830,77 @@ def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfi
         if cached_signature == signature:
             return cached_cfg
 
-    cfg = AlignedVolumeConfig()
+    merged: dict[str, Any] = {}
     for path in paths:
         if path.is_file():
             data: dict[str, Any] = yaml.safe_load(path.read_text()) or {}
             _warn_unknown_fields(AlignedVolumeConfig, data, path)
-            cfg = AlignedVolumeConfig.model_validate(data)
+            merged = _deep_merge(merged, data)
+    cfg = AlignedVolumeConfig.model_validate(merged)
     cache.set(aligned_volume, (cfg, signature))
     return cfg
+
+
+def list_configured_aligned_volumes() -> list[str]:
+    """Names of every aligned volume that has a YAML in any of the
+    directories :func:`aligned_volume_config_dirs` reports. Used by
+    :func:`startup_config_report`; the runtime itself resolves aligned
+    volumes by name from CAVE's datastack info rather than by listing."""
+    names: set[str] = set()
+    for directory in aligned_volume_config_dirs():
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if entry.is_file() and entry.suffix == ".yaml":
+                names.add(entry.stem)
+    return sorted(names)
+
+
+def startup_config_report() -> dict:
+    """One-shot snapshot of what config discovery actually found.
+
+    Computed from exactly the same directory lists the request path uses
+    (:func:`datastack_config_dirs` / :func:`aligned_volume_config_dirs`),
+    so a startup log line built from this cannot disagree with what the
+    picker will offer. Intended to be logged once by ``create_app`` —
+    "which YAMLs did this pod actually pick up" is the first question
+    every misconfigured deployment raises.
+
+    Directories that do not exist are still listed (with the paths as
+    searched) — the absence is the interesting part.
+    """
+    return {
+        "datastack_dirs": [str(d) for d in datastack_config_dirs()],
+        "datastacks": list_configured_datastacks(),
+        "aligned_volume_dirs": [str(d) for d in aligned_volume_config_dirs()],
+        "aligned_volumes": list_configured_aligned_volumes(),
+        "feature_tables_base_uri": current_app.config.get("FEATURE_TABLES_BASE_URI"),
+    }
+
+
+def require_datastack_config(allow_empty: bool) -> None:
+    """Fail fast when no datastack YAML was found anywhere.
+
+    A pod with zero datastack YAMLs boots fine and serves an empty
+    picker, which reads to an operator as "the app is broken" rather than
+    "the config mount is missing." Unless ``allow_empty`` is true (wired
+    to ``CDV_ALLOW_EMPTY_CONFIG``, default false), refuse to start and say
+    which directories were searched and which env var to set.
+    """
+    if allow_empty:
+        return
+    if list_configured_datastacks():
+        return
+    dirs = datastack_config_dirs()
+    searched = ", ".join(str(d) for d in dirs) if dirs else "(no directories configured)"
+    raise RuntimeError(
+        "No datastack configuration found. Searched: "
+        f"{searched}. Set CDV_DATASTACK_CONFIG_DIR to the directory holding "
+        "your `<datastack>.yaml` files (and CDV_ALIGNED_VOLUME_CONFIG_DIR to "
+        "the sibling `aligned_volumes/` directory), or set "
+        "CDV_ALLOW_EMPTY_CONFIG=1 to boot with an empty datastack picker "
+        "anyway."
+    )
 
 
 def cached_datastack_info(datastack: str, client, *, stages=None) -> dict | None:

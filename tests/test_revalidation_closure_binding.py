@@ -65,31 +65,125 @@ def test_default_arg_capture_isolates_each_closure():
     assert [c() for c in closures] == [1, 2, 3]
 
 
-def test_decoration_revalidation_closures_use_default_args():
-    """Lint-style guard: the production refresh closures in
-    `services/decoration.py` must default-arg-capture every variable
-    they reference. Drop one and this test fails — re-read CLAUDE.md
-    before "cleaning up" the signature.
+_REVALIDATION_CLOSURES = ("_refresh_soma", "_refresh_table")
 
-    `_refresh_soma` / `_refresh_table` live inside the `for tbl in ...`
-    loop in `lookup_decorations`; `_table=tbl` in particular pins the
-    loop variable — referencing it free would let a later iteration's
-    `tbl` poison every already-submitted closure. Brittle to renames,
-    but that's the point: any rename re-affirms the rule.
-    """
+# The names each closure captures *today*. This is a floor, not the
+# assertion: `test_decoration_revalidation_closures_capture_everything`
+# derives the real requirement from the closure body, so adding a capture
+# needs no edit here. What this floor catches is the opposite mistake —
+# a refactor that hoists one of these values out of the closure and back
+# into the enclosing scope, which the structural check alone cannot see
+# because the body would no longer reference the name at all.
+_EXPECTED_CAPTURES: dict[str, frozenset[str]] = {
+    "_refresh_soma": frozenset({"_service", "_cf", "_table", "_mv", "_col", "_ds"}),
+    "_refresh_table": frozenset({"_service", "_cf", "_table", "_mv", "_ds"}),
+}
+
+
+def _closure_defs():
+    """`{name: ast.FunctionDef}` for the revalidation closures in
+    `services/decoration.py`, parsed from source."""
+    import ast
     import inspect
 
     from cave_data_viewer.api.services import decoration
 
-    source = inspect.getsource(decoration)
-    for name in ("_refresh_soma", "_refresh_table"):
-        marker = f"def {name}("
-        assert marker in source, f"closure {name!r} not found in decoration.py"
-        # The signature runs from `def <name>(` to the first `):`.
-        signature = source[source.index(marker):].split("):", 1)[0]
-        for captured in ("_service=", "_table=", "_mv="):
-            assert captured in signature, (
-                f"Closure {name!r} in decoration.py must default-arg-capture "
-                f"`{captured}...`. Without it the late-binding bug from "
-                "phase-c regresses — see CLAUDE.md 'late-binding closure bug'."
-            )
+    tree = ast.parse(inspect.getsource(decoration))
+    found = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name in _REVALIDATION_CLOSURES
+    }
+    missing = set(_REVALIDATION_CLOSURES) - set(found)
+    assert not missing, (
+        f"revalidation closures {sorted(missing)} not found in decoration.py. "
+        "If they were renamed, rename them here too — the guard is meant to "
+        "be re-affirmed on every rename, not silently skipped."
+    )
+    return found
+
+
+def _default_arg_names(node) -> set[str]:
+    """Parameter names that carry a default — i.e. the value-captured set.
+    A parameter without a default is not a capture; it's an argument the
+    executor would have to supply, which it never does."""
+    args = node.args.posonlyargs + node.args.args
+    defaults = node.args.defaults
+    with_defaults = args[len(args) - len(defaults):] if defaults else []
+    kwonly = [
+        a
+        for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults)
+        if d is not None
+    ]
+    return {a.arg for a in with_defaults + kwonly}
+
+
+def _free_names(node) -> set[str]:
+    """Names the closure body *reads* without binding them itself.
+
+    Anything left after subtracting the body's own bindings (assignments,
+    `with ... as`, comprehension targets, ...) and Python's builtins must
+    come from the enclosing scope — which is exactly the set that has to
+    be default-arg-captured.
+    """
+    import ast
+    import builtins
+
+    bound: set[str] = set()
+    read: set[str] = set()
+    for child in node.body:
+        for sub in ast.walk(child):
+            if isinstance(sub, ast.Name):
+                if isinstance(sub.ctx, ast.Load):
+                    read.add(sub.id)
+                else:
+                    bound.add(sub.id)
+            elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(sub.name)
+            elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                bound.add(sub.name)
+            elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+                for alias in sub.names:
+                    bound.add((alias.asname or alias.name).split(".")[0])
+    return read - bound - set(dir(builtins))
+
+
+def test_decoration_revalidation_closures_capture_everything():
+    """Lint-style guard: the production refresh closures in
+    `services/decoration.py` must default-arg-capture EVERY variable they
+    reference. Drop one and this test fails — re-read CLAUDE.md before
+    "cleaning up" the signature.
+
+    `_refresh_soma` / `_refresh_table` live inside loops in
+    `lookup_decorations`; `_table=tbl` in particular pins the loop
+    variable — referencing it free would let a later iteration's `tbl`
+    poison every already-submitted closure. The check is structural (AST,
+    not string matching) so it keeps holding as the closures grow new
+    captures.
+    """
+    for name, node in _closure_defs().items():
+        captured = _default_arg_names(node)
+        uncaptured = _free_names(node) - captured
+        assert not uncaptured, (
+            f"Closure {name!r} in decoration.py reads {sorted(uncaptured)} "
+            "from the enclosing scope without default-arg-capturing them. "
+            "Add `_<name>=<value>` parameters — without them the "
+            "late-binding bug from phase-c regresses (CLAUDE.md, "
+            "'late-binding closure bug')."
+        )
+
+
+def test_decoration_revalidation_closures_keep_known_captures():
+    """The captures each closure is known to need are still captures, not
+    values hoisted back into the enclosing scope. See
+    `_EXPECTED_CAPTURES` for why this floor exists alongside the
+    structural check."""
+    for name, node in _closure_defs().items():
+        captured = _default_arg_names(node)
+        expected = _EXPECTED_CAPTURES[name]
+        assert expected <= captured, (
+            f"Closure {name!r} in decoration.py no longer default-arg-captures "
+            f"{sorted(expected - captured)}. If that value genuinely moved out "
+            "of the closure, update _EXPECTED_CAPTURES deliberately — "
+            "see CLAUDE.md 'late-binding closure bug'."
+        )

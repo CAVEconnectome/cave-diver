@@ -1,0 +1,1 @@
+{"fetched_at": 1700000000.0, "value": {"kind": "numeric", "bin_min": 0.0, "bin_max": 100.0, "bin_edges": [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0], "bin_counts": [12, 18, 25, 30, 22, 17, 11, 8, 4, 2], "binning": "linear", "n_finite": 149, "n_null": 3, "log_fallback": false}}

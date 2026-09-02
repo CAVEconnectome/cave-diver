@@ -1,16 +1,23 @@
 """Policy adapters over the shared strict GCS byte transport.
 
 ``CacheObjectStore`` is deliberately fail-open: reads become cache misses
-and writes become no-ops when GCS or pickle fails. ``DocumentObjectStore``
-is strict: durable JSON/YAML operations raise on storage failures so callers
-cannot accidentally report a successful write that never happened.
+and writes become no-ops when GCS or serialization fails.
+``DocumentObjectStore`` is strict: durable JSON/YAML operations raise on
+storage failures so callers cannot accidentally report a successful write
+that never happened.
+
+Cache payloads are serialized by the per-kind codecs in
+:mod:`.l2_codec` — parquet for the tabular kinds, JSON for the small
+dict kinds, a zip of both for the two dataclasses. Deliberately *not*
+pickle: the bucket is shared across pods and deploys, so unpickling it
+would be arbitrary code execution against bytes no single process owns,
+and the pandas pickle payload drifts across library versions.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import pickle
 import time
 from typing import Any
 from urllib.parse import quote
@@ -18,6 +25,7 @@ from urllib.parse import quote
 import yaml
 
 from .blob_store import BlobNotFoundError, BlobStoreError, GcsBlobStore
+from .l2_codec import CODECS, Codec, get_codec
 
 cache_logger = logging.getLogger("cdv.cache.gcs")
 document_logger = logging.getLogger("cdv.documents.gcs")
@@ -34,12 +42,19 @@ class DocumentFormatError(BlobStoreError):
 
 
 class CacheObjectStore:
-    """Fail-open pickle cache keyed by a tuple, list, or string.
+    """Fail-open cache keyed by a tuple, list, or string.
 
     Decoration callers pass tuple keys like `(ds, mat_version, table)`;
     synapse callers pass the SHA1 hex string from `canonical_query_hash`.
     `_object_name` URL-encodes each tuple element so a partner table named
     e.g. `proofreading/status_v1` doesn't blow up the GCS path.
+
+    One store serves exactly one cache `kind`, which picks the codec (see
+    :mod:`.l2_codec`) and therefore the object extension and content type.
+    `kind` is required rather than defaulted: a wrong-codec store would
+    fail every encode and silently disable L2 for that kind, which is
+    exactly the kind of quiet degradation the fail-open policy makes hard
+    to notice.
     """
 
     def __init__(
@@ -48,11 +63,14 @@ class CacheObjectStore:
         prefix: str = "cache/",
         project: str | None = None,
         *,
+        kind: str,
         blobs: GcsBlobStore | None = None,
     ) -> None:
         self._bucket_name = bucket_name
         self._prefix = prefix
         self._project = project
+        self._kind = kind
+        self._codec: Codec = get_codec(kind)
         self._blobs = blobs or GcsBlobStore(bucket_name, prefix, project)
 
     def _object_name(self, key: Any) -> str:
@@ -63,7 +81,7 @@ class CacheObjectStore:
             parts = [quote(str(p), safe="") for p in key]
         else:
             parts = [quote(str(key), safe="")]
-        return "/".join(parts) + ".pkl"
+        return "/".join(parts) + self._codec.extension
 
     def get(self, key: Any) -> tuple[Any, float] | None:
         """Return `(value, fetched_at)` or None. Never raises.
@@ -95,10 +113,16 @@ class CacheObjectStore:
             )
             return None
         try:
-            value, fetched_at = pickle.loads(data)
+            value, fetched_at = self._codec.decode(data)
         except Exception as exc:
+            # A decode failure is a miss, never an error: it means the
+            # object predates a format change (including the pickle →
+            # parquet cutover, whose bytes no codec here will ever
+            # accept) or was truncated mid-write. The caller falls back
+            # to CAVE and rewrites the entry.
             cache_logger.warning(
-                "gcs_get_unpickle_failed obj=%s: %s: %s",
+                "gcs_get_decode_failed kind=%s obj=%s: %s: %s",
+                self._kind,
                 obj_name,
                 type(exc).__name__,
                 exc,
@@ -113,13 +137,15 @@ class CacheObjectStore:
         return value, fetched_at
 
     def set(self, key: Any, value: Any, fetched_at: float) -> None:
-        """Write `(value, fetched_at)` as pickle. Swallows all errors."""
+        """Encode `(value, fetched_at)` with the kind's codec and write it.
+        Swallows all errors."""
         obj_name = self._object_name(key)
         try:
-            data = pickle.dumps((value, fetched_at), protocol=5)
+            data = self._codec.encode(value, fetched_at)
         except Exception as exc:
             cache_logger.warning(
-                "gcs_set_pickle_failed obj=%s: %s: %s",
+                "gcs_set_encode_failed kind=%s obj=%s: %s: %s",
+                self._kind,
                 obj_name,
                 type(exc).__name__,
                 exc,
@@ -135,7 +161,7 @@ class CacheObjectStore:
             self._blobs.put_bytes(
                 self._relative_name(key),
                 data,
-                content_type="application/octet-stream",
+                content_type=self._codec.content_type,
             )
         except Exception as exc:
             cache_logger.warning(
@@ -254,9 +280,10 @@ _KINDS: tuple[str, ...] = (
     # mirror would be a redundant second bucket copy. See the cache's
     # construction in api/__init__.py.
     # Full materialized cell_id ↔ root_id universe for one
-    # (datastack, mat_version). Pickled `CellUniverse` dataclass —
-    # two dense dicts of ~low-six-digits of int→int pairs, single-
-    # digit MB total. Immutable per (ds, mv) by construction:
+    # (datastack, mat_version). A `CellUniverse` dataclass stored as a
+    # zip of three parquet members — two dense dicts of ~low-six-digits
+    # of int→int pairs, single-digit MB total. Immutable per (ds, mv)
+    # by construction:
     # materializations are frozen, so this cache effectively never
     # expires while the mat_version is current. First-pod-on-a-new-
     # mat_version pays the CAVE round-trip; all subsequent pods +
@@ -286,8 +313,9 @@ _RETENTION_CLASSES: tuple[str, ...] = ("default", "longlived")
 # When to bump a kind's version:
 #   - A cached dataclass changes fields (e.g. CachedSpatialFeatures
 #     gains/loses/renames an attribute).
-#   - pandas major version changes (pickle format for DataFrames can
-#     drift in subtle ways across major versions).
+#   - The kind's codec in `services/l2_codec.py` changes its on-disk
+#     layout (a parquet column renamed, a zip member added/removed, a
+#     JSON envelope reshaped).
 #   - The fetcher's output shape changes (e.g. a column type changes,
 #     a dict key is renamed, a value's dtype shifts).
 #   - You realize the cached value's semantics have changed even
@@ -297,23 +325,30 @@ _RETENTION_CLASSES: tuple[str, ...] = ("default", "longlived")
 #   - Adding a new column / dict key with backwards-compatible default
 #     handling at the reader.
 #   - Refactors that don't change the cached value's identity.
+#   - A pandas or pyarrow upgrade on its own. The formats here are
+#     self-describing and version-stable, which is precisely why they
+#     replaced pickle — a library bump no longer invalidates the bucket.
 #
-# The cross-version canary test in `tests/test_cache_pickle_compat.py`
-# is the bite-detector: when a structural change breaks fixture
-# unpickling, the test names the failing kind and tells the developer
-# exactly which constant to bump and how to regenerate the fixture.
-# See `tests/fixtures/cache/README.md`.
+# The cross-version canary test in `tests/test_l2_codec.py` is the
+# bite-detector: when a structural change breaks a committed fixture,
+# the test names the failing kind and tells the developer exactly which
+# constant to bump and how to regenerate the fixture. See
+# `tests/fixtures/cache/README.md`.
 #
-# Invariant: `set(_KINDS) == set(_CACHE_VERSIONS.keys())`. Enforced in
-# `build_l2_stores`.
+# v1 was the pickle era. Every kind moved to v2 with the parquet/JSON
+# cutover: the codecs reject pickle bytes outright, so the v1 subtrees
+# are simply never read again and the bucket lifecycle rule sweeps them.
+#
+# Invariant: `set(_KINDS) == set(_CACHE_VERSIONS.keys()) ==
+# set(l2_codec.CODECS.keys())`. Enforced in `build_l2_stores`.
 _CACHE_VERSIONS: dict[str, str] = {
-    "num_soma": "v1",
-    "table": "v1",
-    "synapse": "v1",
-    "spatial_features": "v1",
-    "unique_values": "v1",
-    "cell_id_universe": "v1",
-    "column_histograms": "v1",
+    "num_soma": "v2",
+    "table": "v2",
+    "synapse": "v2",
+    "spatial_features": "v2",
+    "unique_values": "v2",
+    "cell_id_universe": "v2",
+    "column_histograms": "v2",
 }
 
 
@@ -331,8 +366,8 @@ def build_l2_stores(app) -> dict[str, dict[str, CacheObjectStore]]:
 
     Each store's prefix is
     ``<GCS_CACHE_PREFIX><retention_class>/<kind>/<version>/``,
-    e.g. ``cache/default/cell_type/v1/`` or
-    ``cache/longlived/synapse/v1/``. Version segment is per-kind, sourced
+    e.g. ``cache/default/cell_type/v2/`` or
+    ``cache/longlived/synapse/v2/``. Version segment is per-kind, sourced
     from ``_CACHE_VERSIONS``; bumping a kind's version routes new writes
     to a fresh subtree and leaves the prior subtree to age out via
     bucket lifecycle. Retention class is the **outermost** content
@@ -359,6 +394,17 @@ def build_l2_stores(app) -> dict[str, dict[str, CacheObjectStore]]:
             "object_store.py — see the module docstring for when to "
             "bump vs add."
         )
+    # Same parity rule for the serialization registry: a kind without a
+    # codec has no way to reach the bucket at all.
+    if set(_KINDS) != set(CODECS.keys()):
+        missing = set(_KINDS) - set(CODECS.keys())
+        extra = set(CODECS.keys()) - set(_KINDS)
+        raise RuntimeError(
+            "object_store._KINDS and l2_codec.CODECS keys must match. "
+            f"Missing from CODECS: {sorted(missing)}; "
+            f"extra in CODECS (not in _KINDS): {sorted(extra)}. "
+            "Register a codec in cave_data_viewer/api/services/l2_codec.py."
+        )
     bucket = app.config.get("GCS_CACHE_BUCKET")
     if not bucket:
         return {}
@@ -372,6 +418,7 @@ def build_l2_stores(app) -> dict[str, dict[str, CacheObjectStore]]:
                 bucket,
                 prefix=f"{prefix}{retention}/{kind}/{_CACHE_VERSIONS[kind]}/",
                 project=project,
+                kind=kind,
             )
             for kind in _KINDS
         }
@@ -402,7 +449,7 @@ def build_userdata_store(app) -> DocumentObjectStore | None:
     the lifecycle-rule scope. The bucket setup script's lifecycle rules use
     exact `matchesPrefix` for `cache/default/` and `cache/longlived/`, so
     `userdata/` is exempt — but a future operator widening those prefixes
-    would silently delete user recipes. See scripts/setup_local_cache_bucket.sh
+    would silently delete user recipes. See scripts/dev/setup_local_cache_bucket.sh
     for the warning. Returns None when GCS is not configured."""
     bucket = app.config.get("GCS_CACHE_BUCKET")
     if not bucket:

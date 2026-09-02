@@ -293,8 +293,6 @@ bindings:
     root_id_lookup_main_table: ...
     root_id_lookup_alt_tables: [...]
     synapse: {...}                              # was top-level
-    decoration_warmup: {...}
-    synapse_warmup: {...}
   # examples + recipes stay at project level (workspace-shaped, not binding-shaped)
 examples: [...]
 recipes: [...]
@@ -307,8 +305,8 @@ Several things consolidate naturally:
   to project level.
 - **Everything that's a property of *how we talk to a specific data
   source*** (CAVE datastack name, mat-version policy, synapse table conv-
-  entions, cell-id lookup tables, warmup schedule, cache_alias) moves to
-  the per-binding block.
+  entions, cell-id lookup tables, cache_alias) moves to the per-binding
+  block.
 - **Feature explorer config** flattens: today's
   `feature_explorer: {enabled, cell_id_source_table, manifest_uri}` becomes
   `capabilities.explorer` (enabled-ness) + `manifest_uri` (project-level)
@@ -473,7 +471,7 @@ Working from `docs/multi-dataset-plan.md`:
   model. Convert `config/datastacks/*.yaml` to `config/projects/*.yaml` 1:1
   (each becomes a single-binding project). Lift `examples` / `recipes` /
   `manifest_uri` / capability flags to the project level; push CAVE /
-  synapse / cell-id-lookup / warmup config into the per-binding block.
+  synapse / cell-id-lookup config into the per-binding block.
   Introduce the `DataBinding` Protocol with `LiveCaveBinding` extracted
   from today's code path. SPA reads `display_name` + capabilities from a
   new `GET /projects/<id>` endpoint and gates the sidebar on them.

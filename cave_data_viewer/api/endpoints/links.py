@@ -2,7 +2,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import raise_upstream_or_502, request_client_or_401
+from ._helpers import int_or_422, raise_upstream_or_502, request_client_or_401
 from ..services import state as ngl
 from ..services.datastack_config import (
     aligned_volume_config_for,
@@ -50,7 +50,9 @@ def make_link(ds: str):
     syn_cfg = resolve_synapse_config(av_cfg, cfg)
     nq = NeuronQuery(
         client,
-        root_id=int(root_id),
+        # `query.root_id` is caller-supplied JSON; a non-numeric value is a
+        # 422, not the 500 a bare `int()` outside a try/except produced.
+        root_id=int_or_422(root_id, "root_id"),
         datastack=ds,
         mat_version=mat_version,
         synapse_columns=syn_cfg.merged_columns(),
@@ -64,6 +66,12 @@ def make_link(ds: str):
             selected_partner_ids=selected_partner_ids,
             spelunker_url=current_app.config["SPELUNKER_URL"],
         )
+    except ApiError:
+        # Request-shaped refusals raised inside the resolver (e.g. a
+        # non-integer `selected_partner_ids` entry → 422
+        # `invalid_partner_id`) must not be relabelled as an upstream
+        # failure by the broad handler below.
+        raise
     except Exception as exc:
         raise_upstream_or_502(exc, "link_render_failed", "Failed to render link")
     return jsonify(result)

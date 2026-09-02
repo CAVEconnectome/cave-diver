@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 
 from cachetools import TTLCache
 
+from .swr import SingleFlight
+
 if TYPE_CHECKING:
     from .object_store import DocumentObjectStore
 
@@ -43,14 +45,29 @@ class LonglivedRegistry:
         self._store = info_store
         self._cache: TTLCache = TTLCache(maxsize=64, ttl=ttl_seconds)
         self._lock = threading.Lock()
+        self._single_flight = SingleFlight()
 
     def longlived_set(self, datastack: str) -> set[int]:
         """Return the set of long-lived mat versions for `datastack`.
         Empty set when the marker file is missing, parse fails, GCS is
         unreachable, or the registry isn't configured (no info_store).
+
+        The marker read is consulted from every cache-key construction
+        site, so a TTL rollover lands on many threads at once — the fetch
+        is single-flighted so that costs one GCS round-trip, not one per
+        in-flight request.
         """
         if self._store is None:
             return set()
+        with self._lock:
+            cached = self._cache.get(datastack)
+        if cached is not None:
+            return cached
+        result, _leader = self._single_flight.run(datastack, lambda: self._load(datastack))
+        return result
+
+    def _load(self, datastack: str) -> set[int]:
+        """Leader body: re-check under leadership, then fetch + store."""
         with self._lock:
             cached = self._cache.get(datastack)
         if cached is not None:

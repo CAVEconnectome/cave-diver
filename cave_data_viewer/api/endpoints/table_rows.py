@@ -4,7 +4,7 @@ import pandas as pd
 from flask import Blueprint, jsonify, request
 
 from ..auth import auth_required
-from ._helpers import request_client_or_401
+from ._helpers import int_arg_or_422, request_client_or_401
 from ..errors import ApiError
 from ..services.datastack_config import cached_datastack_info, latest_valid_mat_version
 from ..services.keys import is_live
@@ -73,13 +73,16 @@ bp = Blueprint("table_rows", __name__, url_prefix="/datastacks")
 @auth_required
 def rows(ds: str, table: str):
     args = request.args.to_dict(flat=True)
-    offset = int(args.get("offset", 0))
-    raw_limit = int(args.get("limit", _DEFAULT_ROW_LIMIT))
-    # Clamp to [1, _MAX_ROW_LIMIT] so a malformed query can't ask for an
-    # absurd number of rows. The clamp is silent — the response carries
-    # `limit` reflecting what we actually used, so the SPA can detect the
-    # adjustment if it cares.
-    limit = max(1, min(raw_limit, _MAX_ROW_LIMIT))
+    # `?offset=abc` / `?limit=-1` are caller errors, not server errors —
+    # `int_arg_or_422` turns both into a 422 instead of the 500 a bare
+    # `int()` used to raise. `minimum` rejects (silently bumping a
+    # negative offset would serve a different page than asked for);
+    # `maximum` clamps to _MAX_ROW_LIMIT, which is a service-side ceiling
+    # the response echoes back in its `limit` field.
+    offset = int_arg_or_422("offset", 0, minimum=0)
+    limit = int_arg_or_422(
+        "limit", _DEFAULT_ROW_LIMIT, minimum=1, maximum=_MAX_ROW_LIMIT
+    )
     select_columns_raw = args.get("select_columns")
     select_columns = [c.strip() for c in select_columns_raw.split(",")] if select_columns_raw else None
     is_view_raw = args.get("is_view")
@@ -87,8 +90,12 @@ def rows(ds: str, table: str):
 
     mat_version = args.get("mat_version") or None
 
-    client = request_client_or_401(ds, mat_version)
+    # Parsed before the CAVE client is built: a malformed filter name is a
+    # 422 and must not first cost an auth round-trip (same convention as
+    # the request caps in `tests/test_input_caps.py`).
     filters = parse_filters(args)
+
+    client = request_client_or_401(ds, mat_version)
 
     # In live mode, pre-resolve the latest valid mat version and stamp it on
     # the client. Setting `client.materialize.version` is what makes

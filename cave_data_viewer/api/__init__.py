@@ -62,6 +62,7 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     app.extensions["dcv_recipe_registry"] = RecipeRegistry.from_app(app)
     _init_userdata_store(app)
     _init_l2_immutable_caches(app)
+    _init_cold_fetch_pool(app)
     init_decoration_service(app)
     init_timing(app)
     init_request_state(app)
@@ -113,6 +114,30 @@ def _init_longlived_registry(app: Flask) -> None:
     )
 
 
+def _init_cold_fetch_pool(app: Flask) -> None:
+    """One app-owned pool for request-path cold decoration fetches.
+
+    `lookup_decorations` used to build a fresh `ThreadPoolExecutor` per
+    request that had cold jobs, and abandon it (`shutdown(wait=False)`)
+    when a fetch wedged. Under a burst on a cold pod that is an unbounded
+    thread factory: every concurrent request spawns up to 8 more threads
+    with nothing capping the total. A single bounded pool makes the
+    concurrency a property of the process, and the single-flight in
+    `swr.py` means N requests for the same table now share one job
+    instead of each occupying a worker.
+
+    Size 8 matches the old per-request ceiling. There is no shutdown hook
+    here — `services/lifecycle.py` owns process teardown; until it drains
+    this pool, workers simply exit with the process (an abandoned cold
+    fetch costs a cache entry, nothing more).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    app.extensions["dcv_cold_fetch_pool"] = ThreadPoolExecutor(
+        max_workers=8, thread_name_prefix="cdv-cold-fetch"
+    )
+
+
 def _init_userdata_store(app: Flask) -> None:
     """Per-user JSON/YAML store (currently personal recipes). Sibling of the
     cache stores; lives at `<CDV_GCS_CACHE_PREFIX>userdata/`. None when GCS
@@ -151,11 +176,18 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     The shared `dcv_l2_writer` is consumed by every `LayeredSwrCache`
     in the app (the three here, plus `DecorationService`'s four). One
     executor for all L2 writes — cleaner shutdown semantics
-    (`tools/warm_cache._drain_l2_writer` waits on the single writer)
-    and no executor proliferation as new cache kinds get added.
+    (`services/lifecycle.py::_drain_l2_writer` waits on the single
+    writer, with a deadline) and no executor proliferation as new cache
+    kinds get added.
+
+    The writer is a `BoundedExecutor`, not a plain pool: each queued job
+    closes over a whole DataFrame, so an unbounded queue turns a GCS
+    slowdown into unbounded memory growth. Past `max_queue` the write is
+    dropped and counted — an L2 write is an optimization, and the next
+    request refetches.
     """
-    from concurrent.futures import ThreadPoolExecutor
     from .services.cache_lifecycle import retention_class_for
+    from .services.executors import BoundedExecutor
     from .services.swr import (
         ImmutableCache,
         LayeredImmutableCache,
@@ -169,8 +201,11 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     # of lazy GCS clients) during its own initialization.
     app.extensions["dcv_l2_stores"] = l2
     if l2:
-        app.extensions["dcv_l2_writer"] = ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="cdv-l2-write"
+        app.extensions["dcv_l2_writer"] = BoundedExecutor(
+            max_workers=4,
+            max_queue=64,
+            thread_name_prefix="cdv-l2-write",
+            label="l2_writer",
         )
     else:
         app.extensions["dcv_l2_writer"] = None

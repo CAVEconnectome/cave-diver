@@ -169,8 +169,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # from there into whatever log aggregator the cluster ships to. This
 # format uses `%(U)s` (path only) plus the method and protocol
 # separately, which keeps the same information minus the query string.
-# The Python config installs a worker-exit hook that stops the periodic
-# warmer, drains revalidation work, and flushes pending GCS cache writes.
+# The Python config installs a worker-exit hook that drains in-flight
+# revalidation work and flushes pending GCS cache writes.
 # `--worker-tmp-dir /dev/shm` sidesteps an old K8s perf cliff where
 # gunicorn's heartbeat file on a slow tmpfs caused worker timeouts.
 #
@@ -187,8 +187,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # `--timeout` defaults to 30s; bumped to CDV_TIMEOUT=120 because cold
 # CAVE round-trips on a heavily-connected neuron (synapse fetch ~5s
 # per direction + cell-type table fetch ~10-15s + soma table fetch
-# ~5-10s) can stack to 30s+ on the very first request after cache
-# warmup expiry. K8s pod-level timeouts (ingress idle timeout, etc.)
+# ~5-10s) can stack to 30s+ on the very first request against a cold
+# cache. K8s pod-level timeouts (ingress idle timeout, etc.)
 # should be configured to match or exceed this.
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["sh", "-c", "exec gunicorn \

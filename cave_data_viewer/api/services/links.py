@@ -21,6 +21,7 @@ import yaml
 from flask import current_app
 from pydantic import BaseModel, Field, ValidationError
 
+from ..errors import ApiError
 from . import state as ngl
 from .neuron import NeuronQuery
 
@@ -137,6 +138,34 @@ def _cap_annotations(
     )
 
 
+def _coerce_partner_ids(
+    selected_partner_ids: list[str] | list[int] | None,
+) -> list[int] | None:
+    """Caller-supplied ``query.selected_partner_ids`` → ``list[int]``.
+
+    Validated up front, and with an explicit ``ApiError(422)``, because
+    every caller of :func:`resolve_link` wraps it in a broad
+    ``except Exception`` that reports 502 ``link_render_failed``. A bare
+    ``int(x)`` on a malformed id therefore used to be reported to the
+    client as "CAVE is broken" when the only thing broken was the request
+    body. Endpoints re-raise :class:`ApiError` ahead of that broad except
+    so this status survives.
+    """
+    if not selected_partner_ids:
+        return None
+    coerced: list[int] = []
+    for raw in selected_partner_ids:
+        try:
+            coerced.append(int(raw))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(
+                422,
+                "invalid_partner_id",
+                f"selected_partner_ids entry is not an integer: {raw!r}",
+            ) from exc
+    return coerced
+
+
 def resolve_link(
     *,
     template: LinkTemplate,
@@ -146,9 +175,7 @@ def resolve_link(
     spelunker_url: str,
 ) -> dict:
     """Compose a Neuroglancer state for `template` and render it to a URL."""
-    selected_int_ids = (
-        [int(x) for x in selected_partner_ids] if selected_partner_ids else None
-    )
+    selected_int_ids = _coerce_partner_ids(selected_partner_ids)
 
     df_in, df_out = _resolve_dataframes(nq, template, selected_int_ids)
     df_in, df_out, annotations_total, annotations_truncated = _cap_annotations(

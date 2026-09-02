@@ -2,7 +2,7 @@ from flask import Blueprint, jsonify, request
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import make_request_client_factory, raise_upstream_or_502
+from ._helpers import int_or_422, make_request_client_factory, raise_upstream_or_502
 from ..services.datastack_config import (
     aligned_volume_config_for,
     check_live_allowed,
@@ -171,7 +171,9 @@ def make_plot(ds: str, spec_name: str):
             syn_cfg = resolve_synapse_config(av_cfg, cfg)
             nq = NeuronQuery(
                 client,
-                root_id=int(root_id),
+                # Caller-supplied JSON: a non-numeric `root_id` is a 422,
+                # not the 500 a bare `int()` here used to produce.
+                root_id=int_or_422(root_id, "root_id"),
                 datastack=ds,
                 mat_version=mat_version,
                 synapse_aggregation_rules=syn_cfg.aggregation_rules_for_neuron_query(),

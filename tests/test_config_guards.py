@@ -80,4 +80,4 @@ def test_cave_timeout_defaults():
     app = create_app()
     assert app.config["CAVE_CONNECT_TIMEOUT_SECONDS"] == 10
     assert app.config["CAVE_READ_TIMEOUT_SECONDS"] == 300
-    assert app.config["MAX_PARTNERS"] == 5000
+    assert app.config["MAX_PARTNERS"] == 20000

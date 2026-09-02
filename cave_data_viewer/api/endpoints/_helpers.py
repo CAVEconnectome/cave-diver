@@ -26,7 +26,7 @@ the underlying ``KeyError`` (or ``None`` source) into the appropriate
 404 ``ApiError`` with the wire-contract code string.
 """
 
-from flask import current_app
+from flask import current_app, request
 
 from ..auth import current_token, is_dev_bypass
 from ..cave import request_client
@@ -37,6 +37,7 @@ from ..services.embeddings import (
     FeatureTableSpec,
     source_for,
 )
+from ..services.embeddings.runtime import parse_mat_version
 
 # Re-exported so endpoint modules have one import for the "a CAVE call
 # blew up" path. The implementation lives in `services/upstream.py`
@@ -44,6 +45,86 @@ from ..services.embeddings import (
 # it too, and a service importing from `endpoints/` would invert the
 # layering — and cycle, since this module imports `services.embeddings`.
 from ..services.upstream import raise_upstream_or_502 as raise_upstream_or_502
+
+
+def int_arg_or_422(
+    name: str,
+    default: int | None = None,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int | None:
+    """Read ``request.args[name]`` as an int, or raise ``ApiError(422)``.
+
+    A bare ``int(request.args.get(...))`` is the single most common way an
+    endpoint turns a typo'd query string into a 500 — ``?limit=abc`` and
+    ``?mat_version=v661`` both raise ``ValueError`` outside any handler
+    and land in the last-resort error handler as "internal error", which
+    tells the caller nothing. This gives them the 422 they deserve, with
+    a machine-readable ``invalid_<name>`` code.
+
+    Absent or empty values return ``default`` (so ``?limit=`` behaves the
+    same as omitting it — the SPA emits empty params for cleared inputs).
+
+    ``minimum`` **rejects**: a value below it is a caller error and gets a
+    422, because silently raising ``?offset=-5`` to 0 would serve a
+    different page than asked for without saying so.
+
+    ``maximum`` **clamps**: it is a service-side ceiling, not part of the
+    caller's contract, and the endpoints that use it echo the effective
+    value back in the response so a caller can notice the adjustment.
+    """
+    raw = request.args.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except (TypeError, ValueError) as exc:
+        raise ApiError(
+            422,
+            f"invalid_{name}",
+            f"{name} must be an integer, got {raw!r}",
+        ) from exc
+    if minimum is not None and value < minimum:
+        raise ApiError(
+            422,
+            f"invalid_{name}",
+            f"{name} must be >= {minimum}, got {value}",
+        )
+    if maximum is not None and value > maximum:
+        return maximum
+    return value
+
+
+def int_or_422(raw, name: str) -> int:
+    """Coerce an already-extracted value (JSON body field, list item) to
+    an int, raising ``ApiError(422, "invalid_<name>")`` instead of letting
+    a bare ``int()`` escape as a 500. The query-string counterpart is
+    :func:`int_arg_or_422`."""
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(
+            422,
+            f"invalid_{name}",
+            f"{name} must be an integer, got {raw!r}",
+        ) from exc
+
+
+def mat_version_arg_or_422(name: str = "mat_version") -> int | str | None:
+    """Read ``request.args[name]`` as the int / ``"live"`` / ``None``
+    tri-state every route uses, raising ``ApiError(422,
+    "invalid_mat_version")`` on anything else.
+
+    Delegates to :func:`services.embeddings.runtime.parse_mat_version`
+    so the feature-explorer routes (which call it directly on both query
+    strings and JSON bodies) and the connectivity-side routes cannot
+    drift apart on what counts as a valid version.
+    """
+    try:
+        return parse_mat_version(request.args.get(name))
+    except ValueError as exc:
+        raise ApiError(422, f"invalid_{name}", str(exc)) from exc
 
 
 def _client_timeouts() -> dict[str, float]:

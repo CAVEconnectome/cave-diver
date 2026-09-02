@@ -48,17 +48,17 @@ blob is still trustworthy." Each side owns what it's good at.
 
 ## Object layout in the bucket
 
-Every L2 entry is a single pickled `(value, fetched_at)` tuple at a
-deterministic path:
+Every L2 entry holds one `(value, fetched_at)` pair at a deterministic
+path:
 
 ```
-<GCS_CACHE_PREFIX><retention_class>/<kind>/<version>/<key-component-1>/.../<final>.pkl
+<GCS_CACHE_PREFIX><retention_class>/<kind>/<version>/<key-component-1>/.../<final>.<ext>
 ```
 
 `retention_class` is `default` (2-day sweep) or `longlived` (730-day
 sweep), chosen at write time based on whether the request's
 `mat_version` is named in the marker file (see *Retention classes*
-below). `<version>` is the per-kind pickle-format version from
+below). `<version>` is the per-kind format version from
 `_CACHE_VERSIONS` in `services/object_store.py` — bumping it routes new
 writes to a fresh subtree and lets the old one age out via the lifecycle
 rule. `<kind>` is one of `num_soma`, `table`, `synapse`,
@@ -66,16 +66,18 @@ rule. `<kind>` is one of `num_soma`, `table`, `synapse`,
 `column_histograms`; there is no `cell_type` kind (cell-type tables are
 ordinary decoration tables and live under `table/`).
 
+`<ext>` follows the kind's codec (see *Object formats* below).
+
 Concrete examples (default `GCS_CACHE_PREFIX=cache/`):
 
 ```
-cache/default/num_soma/v1/minnie65_public/1718/nucleus_neuron_svm.pkl
-cache/default/table/v1/minnie65_public/1718/aibs_cell_info.pkl
-cache/default/table/v1/minnie65_public/1718/proofreading_status_and_strategy.pkl
-cache/default/synapse/v1/<sha1-hex>.pkl
+cache/default/num_soma/v2/minnie65_public/1718/nucleus_neuron_svm.parquet
+cache/default/table/v2/minnie65_public/1718/aibs_cell_info.parquet
+cache/default/table/v2/minnie65_public/1718/proofreading_status_and_strategy.parquet
+cache/default/synapse/v2/<sha1-hex>.parquet
 
-cache/longlived/table/v1/minnie65_public/1764/aibs_cell_info.pkl
-cache/longlived/synapse/v1/<sha1-hex>.pkl
+cache/longlived/table/v2/minnie65_public/1764/aibs_cell_info.parquet
+cache/longlived/synapse/v2/<sha1-hex>.parquet
 
 cache/info/minnie65_public-longlived-versions.json   ← marker file (NOT swept)
 ```
@@ -87,6 +89,40 @@ filename, and the hash collapses them into a stable identifier.
 
 Tuple key components are URL-encoded so a partner table named e.g.
 `proofreading/status_v1` doesn't accidentally introduce a path separator.
+
+### Object formats
+
+Each kind is serialized by a codec in `services/l2_codec.py`. The bucket
+is shared across pods and deploys, so its wire format is a compatibility
+surface — deliberately boring, self-describing formats rather than
+pickle:
+
+| kind | format | notes |
+| --- | --- | --- |
+| `synapse` | parquet (`.parquet`) | the DataFrame straight from `pa.Table.from_pandas`; int64 root ids stay int64 |
+| `num_soma`, `table` | parquet (`.parquet`) | wide: one row per `root_id`, one column per annotation field |
+| `spatial_features` | zip (`.zip`) | `intrinsic` / `per_direction_{in,out}` parquet members + `summary_panels.json` + `meta.json` |
+| `cell_id_universe` | zip (`.zip`) | one parquet member per direction dict + a positions member + `meta.json` |
+| `unique_values`, `column_histograms` | JSON (`.json`) | `{"fetched_at": …, "value": …}` envelope |
+
+`fetched_at` rides in the parquet file's schema metadata
+(`cdv_fetched_at`), in the zip's `meta.json`, or in the JSON envelope —
+it is load-bearing, because a cold pod promotes an L2 hit into L1 under
+the **original** CAVE query time, so freshness reflects the CAVE query
+and not the GCS read.
+
+**Pickle is gone, and must not come back.** `v1` was the pickle era. Two
+reasons it went: unpickling bytes from a bucket that every pod can write
+is arbitrary code execution across a trust boundary no single process
+owns, and the pandas pickle payload drifts across library versions, so a
+routine dependency bump would quietly turn a warm bucket cold. The
+codecs reject pickle bytes outright (`tests/test_l2_codec.py` asserts it
+per kind), so `v1` objects are unreachable by design and the lifecycle
+rule sweeps them with no migration step.
+
+A practical bonus: every object is now openable with an ordinary tool —
+`pandas.read_parquet`, `jq`, `unzip` — which makes *Inspect what's in
+the cache* below a real debugging path rather than a pickle incantation.
 
 ## Bucket setup (one-time, per deployment)
 
@@ -142,7 +178,7 @@ Apply with `gcloud storage buckets update`:
 
 ```bash
 gcloud storage buckets update gs://my-cdv-cache \
-  --lifecycle-file=lifecycle.json
+  --lifecycle-file=scripts/dev/lifecycle.example.json
 ```
 
 Verify:
@@ -492,23 +528,31 @@ The replacement pod boots cold L1, hits L2, promotes entries with
 preserved `fetched_at`. User sees one ~30ms tax per L2 read instead of a
 multi-second CAVE refetch. **No action required.**
 
-### Schema change to a pickled value (deploy-time risk)
+### Schema change to a cached value (deploy-time risk)
 
 If a deploy changes the shape of a cached value (e.g. adds a column to
-the partner-record dict, changes a class path, bumps pickle protocol),
-the new code reads an old object from L2 and fails to deserialize.
+the partner-record dict, renames a dataclass field, reshapes a codec's
+on-disk layout), the new code reads an old object from L2 and fails to
+decode it.
 
-App behavior on deserialization failure:
+App behavior on decode failure:
 
 - **L1**: `SwrCache._safe_loads` evicts the entry, logs `swr_deserialize_failed`,
   treats as a cache miss.
 - **L2 (`CacheObjectStore.get`)**: catches the exception, logs
-  `gcs_get_failed`, returns None — also treated as a miss.
+  `gcs_get_decode_failed`, returns None — also treated as a miss.
 
 The next CAVE fetch repopulates with the new shape and overwrites the
-poisoned object. **No action required.** Watch for `gcs_get_failed` log
-spikes immediately after deploy as a normal sign that the cache is
-rolling forward.
+poisoned object. **No action required.** Watch for
+`gcs_get_decode_failed` log spikes immediately after deploy as a normal
+sign that the cache is rolling forward.
+
+The preferred handling for an *intentional* shape change is to bump the
+kind's entry in `_CACHE_VERSIONS` instead, which routes new writes to a
+fresh `<version>/` subtree and leaves the old one to the lifecycle rule
+— no failed reads at all. The canary test in `tests/test_l2_codec.py`
+fires when a change needs that bump; see
+`tests/fixtures/cache/README.md`.
 
 If the poisoned objects are large and you don't want to wait for the
 self-heal, see *Manual invalidation* below.
@@ -558,20 +602,27 @@ gate freshness.
 
 ```bash
 # List by kind
-gsutil ls -lh gs://my-cdv-cache/cache/cell_type/
+gsutil ls -lh gs://my-cdv-cache/cache/default/table/v2/
 
 # List for a specific datastack + version
-gsutil ls -lh gs://my-cdv-cache/cache/cell_type/minnie65_public/1718/
+gsutil ls -lh gs://my-cdv-cache/cache/default/table/v2/minnie65_public/1718/
 
-# Pull one object and look at it (debugging only — pickled)
-gsutil cp gs://my-cdv-cache/cache/cell_type/minnie65_public/1718/aibs_cell_info.pkl /tmp/snap.pkl
-python -c "import pickle; v, ts = pickle.load(open('/tmp/snap.pkl','rb')); print(type(v), 'rows:', len(v), 'fetched_at:', ts)"
+# Pull one object and look at it. Cache objects are plain parquet /
+# JSON / zip, so any standard tool opens them — no app import needed.
+gsutil cp gs://my-cdv-cache/cache/default/table/v2/minnie65_public/1718/aibs_cell_info.parquet /tmp/snap.parquet
+python -c "import pandas; df = pandas.read_parquet('/tmp/snap.parquet'); print(df.dtypes); print(df.head())"
+
+# `fetched_at` lives in the parquet schema metadata.
+python -c "import pyarrow.parquet as pq; print(pq.read_schema('/tmp/snap.parquet').metadata[b'cdv_fetched_at'])"
+
+# JSON kinds (unique_values, column_histograms) read with jq;
+# zip kinds (spatial_features, cell_id_universe) with unzip -l.
 ```
 
 ### Bust one snapshot (poisoned data, urgent invalidation)
 
 ```bash
-gsutil rm gs://my-cdv-cache/cache/default/table/v1/minnie65_public/1718/aibs_cell_info.pkl
+gsutil rm gs://my-cdv-cache/cache/default/table/v2/minnie65_public/1718/aibs_cell_info.parquet
 ```
 
 The next request that needs that decoration falls through to CAVE,
@@ -613,7 +664,9 @@ Watch these log signatures on the API:
 | `gcs_set_failed` (sustained) | L2 writes failing — same as above, plus possibly bucket permissions | Same |
 | `gcs_blob_<operation>_failed` | Strict GCS transport operation failed; document callers receive the error while cache adapters convert it to a miss/no-op | Check bucket name, identity permissions, network, and GCS status |
 | `layered_l2_get_failed` | Any L2 implementation raised — `CacheObjectStore` swallows internally, so this only fires on a custom / test L2 | Check L2 wiring |
-| `swr_deserialize_failed` | L1 entry couldn't be unpickled — likely a deploy that changed value shape | Watch for resolution within an hour; if persistent, wipe affected prefix |
+| `gcs_get_decode_failed` | An L2 object couldn't be decoded — a prior-format object (including a pre-v2 pickle), a truncated write, or a deploy that changed value shape | Expected briefly after a format change; if persistent, bump the kind's `_CACHE_VERSIONS` entry |
+| `gcs_set_encode_failed` | A value the kind's codec can't represent — nothing was written | Investigate: the fetcher's output shape drifted from what the codec expects |
+| `swr_deserialize_failed` | L1 entry couldn't be deserialized — likely a deploy that changed value shape | Watch for resolution within an hour; if persistent, wipe affected prefix |
 | `synapse_l2_hit[<dir>]` (timer) | A synapse df came from L2 instead of CAVE | Normal; expected on cold pods |
 | `synapse_query[<dir>]` (timer) | Full CAVE round-trip for synapse df | Normal on first fetch; investigate if persistent under steady load |
 
@@ -626,13 +679,13 @@ logged at warning level — they happen on every cold pod start.
 GCS Console (or `gcloud storage buckets describe`) shows total object
 count and storage size. Useful sanity checks:
 
-- Object count under `cache/cell_type/` should bound at `~(number of
-  configured cell-type tables) × (number of recent mat versions
-  retained by the lifecycle rule)`. A runaway number suggests the
-  rule isn't firing or the prefix is wrong.
-- Object size: a single decoration table is typically 1–50 MB pickled.
-  Synapse dfs are 1–5 MB. Wildly larger objects suggest a value-shape
-  change worth investigating.
+- Object count under `cache/default/table/v2/` should bound at
+  `~(number of configured decoration tables) × (number of recent mat
+  versions retained by the lifecycle rule)`. A runaway number suggests
+  the rule isn't firing or the prefix is wrong.
+- Object size: a single decoration table is typically 1–20 MB as
+  parquet. Synapse dfs are under a few MB. Wildly larger objects
+  suggest a value-shape change worth investigating.
 
 ## Backup and disaster recovery
 
@@ -665,7 +718,9 @@ with fresher data). Skip it.
   bucket. An operator provisions the bucket and the lifecycle rule once;
   the app only reads and writes objects.
 - **Per-environment cache busting on deploy.** A deploy that changes
-  pickled shapes will self-heal — old objects fail to deserialize,
-  new objects get written. If you want a clean cut at deploy time,
+  cached value shapes will self-heal — old objects fail to decode,
+  new objects get written. Bumping the kind's `_CACHE_VERSIONS` entry
+  is the tidier version of the same thing. If you want a clean cut
+  across every kind at deploy time,
   bump `CDV_GCS_CACHE_PREFIX` (e.g. include the app version) and let
   the lifecycle rule sweep the old prefix on its normal schedule.

@@ -1,8 +1,15 @@
 """Validate deployment configuration bundles and package templates.
 
-By default the checker discovers the repository's ``config/`` directory plus
-every ``config_*`` directory.  A deployment bundle has the same shape as the
-directory mounted at ``/app/config``::
+By default the checker validates exactly what the *runtime* would read: the
+repository's ``config/`` directory when it carries a ``datastacks/``
+subdirectory, plus the bundle containing ``CDV_DATASTACK_CONFIG_DIR`` /
+``CDV_ALIGNED_VOLUME_CONFIG_DIR`` (those env vars name the leaf YAML
+directory, so the bundle root is their parent).  When neither is configured
+it falls back to the repository's ``config_*`` example bundles and prints a
+note that the runtime does not read them unless pointed at one.
+
+A deployment bundle has the same shape as the directory mounted at
+``/app/config``::
 
     datastacks/*.yaml
     aligned_volumes/*.yaml
@@ -20,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -250,10 +258,60 @@ def _check_feature_tables(config_root: Path, *, quiet: bool) -> list[str]:
     return errors
 
 
+def _runtime_config_roots(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Bundle roots the *runtime* would actually read, in the runtime's
+    own precedence order.
+
+    Two sources, matching ``services/datastack_config.py``:
+
+    - ``<repo>/config`` when it exists and carries a ``datastacks/``
+      subdirectory (source checkouts, and the Docker ``/app/config``
+      bind-mount);
+    - the deployment overrides ``CDV_DATASTACK_CONFIG_DIR`` /
+      ``CDV_ALIGNED_VOLUME_CONFIG_DIR``. Those env vars point at the
+      *leaf* directory holding the YAML files, so the bundle root this
+      checker walks is their parent.
+    """
+    roots: list[Path] = []
+
+    def _add(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved.is_dir() and resolved not in roots:
+            roots.append(resolved)
+
+    repo_config = repo_root / "config"
+    if (repo_config / "datastacks").is_dir():
+        _add(repo_config)
+    for env_name in ("CDV_DATASTACK_CONFIG_DIR", "CDV_ALIGNED_VOLUME_CONFIG_DIR"):
+        raw = os.environ.get(env_name)
+        if raw:
+            _add(Path(raw).parent)
+    return roots
+
+
 def _discover_config_roots(repo_root: Path = REPO_ROOT) -> list[Path]:
-    candidates = [repo_root / "config"]
-    candidates.extend(sorted(repo_root.glob("config_*")))
-    return [path for path in candidates if path.is_dir()]
+    """Default set of bundle roots to validate.
+
+    Prefers what the runtime would read (:func:`_runtime_config_roots`).
+    Only when nothing is configured does it fall back to the repository's
+    ``config_*`` example bundles — and it says out loud that the runtime
+    will not read those unless pointed at one, so a green run against
+    ``config_minnie`` is never mistaken for "the deployment is wired up."
+    """
+    roots = _runtime_config_roots(repo_root)
+    if roots:
+        return roots
+    fallback = [path for path in sorted(repo_root.glob("config_*")) if path.is_dir()]
+    if fallback:
+        print(
+            "[note] No runtime config root found (no <repo>/config/datastacks, "
+            "no CDV_DATASTACK_CONFIG_DIR / CDV_ALIGNED_VOLUME_CONFIG_DIR). "
+            "Falling back to the repository's example bundles: "
+            f"{', '.join(path.name for path in fallback)}. The runtime will "
+            "NOT read these unless CDV_DATASTACK_CONFIG_DIR points at one "
+            "(e.g. CDV_DATASTACK_CONFIG_DIR=config_minnie/datastacks)."
+        )
+    return fallback
 
 
 def _check_config_root(config_root: Path, *, quiet: bool) -> tuple[list[str], int]:
@@ -293,7 +351,10 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help=(
             "Deployment bundle to validate. Repeat for multiple deployments. "
-            "Defaults to config/ plus every config_* directory in the repository."
+            "Defaults to the roots the runtime reads (<repo>/config when it "
+            "has a datastacks/ subdirectory, plus the parent of "
+            "CDV_DATASTACK_CONFIG_DIR / CDV_ALIGNED_VOLUME_CONFIG_DIR), "
+            "falling back to the repository's config_* example bundles."
         ),
     )
     parser.add_argument(

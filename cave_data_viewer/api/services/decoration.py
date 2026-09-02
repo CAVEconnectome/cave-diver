@@ -74,6 +74,36 @@ _TICKET_REFRESH_DEADLINE_SECONDS = 2 * 60
 _COLD_FETCH_TIMEOUT_SECONDS = 300.0
 
 
+def _cold_fetch_pool() -> ThreadPoolExecutor:
+    """The app-owned pool for request-path cold decoration fetches.
+
+    Built in ``api/__init__.py::_init_cold_fetch_pool``. Falls back to a
+    process-wide pool of the same size when there's no app context (unit
+    tests calling ``lookup_decorations`` directly), so the fan-out shape
+    is identical either way.
+    """
+    try:
+        from flask import current_app, has_app_context
+
+        if has_app_context():
+            pool = current_app.extensions.get("dcv_cold_fetch_pool")
+            if pool is not None:
+                return pool
+    except Exception:  # pragma: no cover — flask is a hard dep
+        pass
+    global _FALLBACK_COLD_POOL
+    with _FALLBACK_COLD_POOL_LOCK:
+        if _FALLBACK_COLD_POOL is None:
+            _FALLBACK_COLD_POOL = ThreadPoolExecutor(
+                max_workers=8, thread_name_prefix="cdv-cold-fetch-fallback"
+            )
+        return _FALLBACK_COLD_POOL
+
+
+_FALLBACK_COLD_POOL: ThreadPoolExecutor | None = None
+_FALLBACK_COLD_POOL_LOCK = threading.Lock()
+
+
 def _l1_meta(cache, key) -> tuple[Any, float] | None:
     """`get_with_meta` restricted to the in-process (L1) layer.
 
@@ -84,12 +114,12 @@ def _l1_meta(cache, key) -> tuple[Any, float] | None:
     a *different* pod already wrote, which by construction is not the
     refresh this ticket is waiting on. Poll therefore reads L1 only.
 
-    ``_l1`` is the composed :class:`SwrCache` on a layered cache; a plain
-    ``SwrCache`` is its own L1. (A public ``get_with_meta_l1`` on
-    ``_BaseLayeredCache`` would be tidier; ``swr.py`` is owned elsewhere.)
+    A layered cache exposes ``get_with_meta_l1`` for exactly this; a
+    plain ``SwrCache`` is its own L1, so its ``get_with_meta`` already
+    has the required semantics.
     """
-    l1 = getattr(cache, "_l1", cache)
-    return l1.get_with_meta(key)
+    reader = getattr(cache, "get_with_meta_l1", cache.get_with_meta)
+    return reader(key)
 
 
 def _row_digest(rec: dict[str, Any]) -> int:
@@ -148,11 +178,12 @@ class DecorationService:
         #   which need a Flask app context (CAVEclient setup) and
         #   per-key dedup (avoid stampeding refetches on the same
         #   (ds, mv, table) snapshot).
-        # - `dcv_l2_writer` (plain ThreadPoolExecutor, owned by
-        #   `_init_l2_infrastructure`): used by every LayeredSwrCache
+        # - `dcv_l2_writer` (BoundedExecutor, owned by
+        #   `_init_l2_immutable_caches`): used by every LayeredSwrCache
         #   for fire-and-forget L2 writes. L2 writes don't need app
         #   context and are idempotent for a given cache key, so the
-        #   simpler executor is the right tool.
+        #   simpler executor is the right tool; its queue is bounded
+        #   because each pending job pins a whole snapshot in memory.
         self.executor = RevalidationExecutor(
             app, max_workers=app.config["DECORATION_REVALIDATION_WORKERS"]
         )
@@ -250,19 +281,99 @@ class DecorationService:
         timestamp=None,
         stages: dict | None = None,
     ) -> dict[int, dict]:
-        """The single fetch -> cache.set -> cell-id-backfill path.
+        """Unconditional fetch -> cache.set -> cell-id-backfill.
 
-        Shared by both decoration-cache writers — the request-path cold
-        fetch and background revalidation.
+        This is the *revalidation* writer: it always re-queries CAVE and
+        overwrites the entry, which is the whole point of a background
+        refresh on a stale key. The request-path cold miss goes through
+        :meth:`load_cold` instead, which adds single-flight so a burst
+        of concurrent cold requests costs one CAVE query.
+
         Fetcher dispatch, cache-key construction (via
         :func:`decoration_cache_key`, which applies the alias) and the
         soma cell-id back-population all happen here, in exactly one
         place, so the writers can't drift. Returns the freshly fetched
-        lookup dict so request-path callers can use it directly.
+        lookup dict so callers can use it directly.
         """
         from .cache_accessors import decoration_cache_key
 
         live = is_live(mat_version)
+        value = self._fetch_snapshot(
+            kind=kind,
+            ds=ds,
+            mat_version=mat_version,
+            table=table,
+            client=client,
+            soma_root_id_column=soma_root_id_column,
+            timestamp=timestamp,
+            stages=stages,
+        )
+        # The accessor's key builder applies cache_datastack() so every
+        # writer lands on the same key the request-path readers consult.
+        self.cache_for(kind, live).set(
+            decoration_cache_key(ds, mat_version, table), value
+        )
+        return value
+
+    def load_cold(
+        self,
+        *,
+        kind: Literal["num_soma", "table"],
+        ds: str,
+        mat_version,
+        table: str,
+        client,
+        soma_root_id_column: str = "pt_root_id",
+        timestamp=None,
+        stages: dict | None = None,
+    ) -> dict[int, dict]:
+        """Request-path cold miss: fetch under single-flight.
+
+        Differs from :meth:`refresh_cache` in exactly one way — it goes
+        through the cache's ``get_or_fetch``, so (a) a value another
+        thread just stored is reused instead of re-queried, (b) an L2
+        entry is consulted once by the leader rather than once per
+        waiting request, and (c) concurrent misses on the same
+        ``(ds, mv, table)`` collapse to a single CAVE round-trip.
+
+        Never use this for revalidation: a stale-but-servable entry is a
+        hit here, so a revalidation routed through it would refresh
+        nothing.
+        """
+        from .cache_accessors import decoration_cache_key
+
+        cache = self.cache_for(kind, is_live(mat_version))
+        key = decoration_cache_key(ds, mat_version, table)
+
+        def _fetch() -> dict[int, dict]:
+            return self._fetch_snapshot(
+                kind=kind,
+                ds=ds,
+                mat_version=mat_version,
+                table=table,
+                client=client,
+                soma_root_id_column=soma_root_id_column,
+                timestamp=timestamp,
+                stages=stages,
+            )
+
+        return cache.get_or_fetch(key, _fetch)
+
+    def _fetch_snapshot(
+        self,
+        *,
+        kind: Literal["num_soma", "table"],
+        ds: str,
+        mat_version,
+        table: str,
+        client,
+        soma_root_id_column: str,
+        timestamp,
+        stages: dict | None,
+    ) -> dict[int, dict]:
+        """Fetcher dispatch + soma cell-id back-population, without the
+        cache write. Both writers above compose it with their own
+        storage policy."""
         if kind == "num_soma":
             value = _fetch_num_soma_table(
                 client,
@@ -280,17 +391,19 @@ class DecorationService:
                 stages=stages,
                 timestamp=timestamp,
             )
-        # The accessor's key builder applies cache_datastack() so every
-        # writer lands on the same key the request-path readers consult.
-        self.cache_for(kind, live).set(
-            decoration_cache_key(ds, mat_version, table), value
-        )
         # The soma fetch is also the canonical (root_id, cell_id) source —
         # back-populate the cell-id caches. Materialized mode only: a
         # concrete integer version pins stable cell_ids; live ids drift.
-        if kind == "num_soma" and not live:
+        if kind == "num_soma" and not is_live(mat_version):
             _populate_cell_id_caches_from_soma(value, ds)
         return value
+
+    def stats(self) -> dict[str, int]:
+        """Ticket-store size, for the cache-observability endpoint. Read
+        under the ticket lock — `TTLCache.__len__` walks the expiry
+        structure and is not safe against concurrent mutation."""
+        with self._tickets_lock:
+            return {"tickets": len(self.tickets)}
 
     # --- Tickets --------------------------------------------------------------
 
@@ -1081,21 +1194,28 @@ def lookup_decorations(
         from .request_context import capture_request_context
 
         ctx = capture_request_context()
-        # Not a `with` block: the context manager's implicit
-        # `shutdown(wait=True)` would re-block on exactly the wedged call
-        # the per-future timeout exists to escape from. Abandon instead —
-        # the orphaned thread finishes or dies with the worker, and its
-        # `refresh_cache` still populates the cache if it ever returns.
-        pool = ThreadPoolExecutor(max_workers=min(len(cold_jobs), 8))
+        # One app-owned pool (`dcv_cold_fetch_pool`, 8 workers) rather
+        # than a per-request one: a burst on a cold pod used to spawn 8
+        # threads *per request* with no global ceiling. Requests that
+        # collide on the same (ds, mv, table) now also collapse inside
+        # `load_cold`'s single-flight, so the pool sees one job, not N.
+        #
+        # Futures are abandoned (not joined) on timeout — the same
+        # reasoning as before: waiting on a wedged CAVE call is exactly
+        # what the per-fan-out deadline exists to escape. The shared pool
+        # is never shut down here; the orphaned job finishes or dies with
+        # the process, and its cache write still lands if it returns.
+        pool = _cold_fetch_pool()
+        futures: dict = {}
         try:
-            futures: dict = {}
             for kind, table in cold_jobs:
-                # refresh_cache does the fetch + cache.set + (soma) cell-id
-                # back-population; the cold path just needs the returned
-                # value to populate the request's served records.
+                # load_cold does the fetch + cache.set + (soma) cell-id
+                # back-population under single-flight; the cold path just
+                # needs the returned value to populate the request's
+                # served records.
                 futures[
                     pool.submit(
-                        service.refresh_cache,
+                        service.load_cold,
                         kind=kind,
                         ds=ds,
                         mat_version=mat_version,
@@ -1130,7 +1250,11 @@ def lookup_decorations(
                 else:
                     table_lookups[table] = result
         finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            # Shared pool — never shut down from a request. Cancel only
+            # what has not started; a running job is left to finish and
+            # populate the cache for the next request.
+            for fut in futures:
+                fut.cancel()
 
     # Live-mode delta fill-in. For warm-cache hits (where snapshot_time
     # is set), check the chunkedgraph delta between snapshot and the

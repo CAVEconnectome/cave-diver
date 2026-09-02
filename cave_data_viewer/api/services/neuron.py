@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -71,6 +72,17 @@ class NeuronQuery:
         # Fresh per request because NQ is request-scoped; cross-request
         # memoization rides on the bulk num_soma decoration cache.
         self._soma_summary_memo: dict | None = None
+        # Per-NQ memo for `_synapse_df`, keyed by direction. Needed in
+        # *every* mode, but load-bearing in live mode: `_cache_key`
+        # returns None there, so before this each of the six call sites
+        # (partners_in/out, median-dist, spatial features, summary
+        # counts, link building) re-ran a full-width CAVE synapse query.
+        # NeuronQuery is constructed per request (endpoints/connectivity,
+        # plots, links; services/seed), so the memo's lifetime is the
+        # request's — a live request still sees data pinned to
+        # `timestamp_for_consistency`, never a cross-request snapshot.
+        self._synapse_memo: dict[str, pd.DataFrame] = {}
+        self._synapse_memo_lock = threading.Lock()
         # Legacy field — `df.attrs["timestamp"]` from the synapse query
         # that CAVE echoes back. Kept for backwards-compat in callers
         # that still read `timestamp_used`, but `timestamp_for_consistency`
@@ -127,49 +139,81 @@ class NeuronQuery:
         instead. Per-direction timers would double-count under
         parallelization (sum of two parallel calls > wall time), which
         broke `cave_ms` / `processing_ms` rollup math.
+
+        Two layers of dedup:
+          1. `self._synapse_memo` — within this request, per direction.
+             The only protection live mode has (no cache key there).
+          2. `cache.get_or_fetch_with_layer` — across requests and, on a
+             cold key, across concurrent requests: one leader queries
+             CAVE, everyone else waits on its result.
         """
         if self.synapse_table is None:
             raise ValueError("synapse_table is not configured for this datastack")
+        with self._synapse_memo_lock:
+            memoized = self._synapse_memo.get(direction)
+        if memoized is not None:
+            return memoized
+
         key = self._cache_key("synapses", direction=direction)
         from .cache_accessors import get_synapse_cache
         cache = get_synapse_cache() if key else None
+
+        def _fetch() -> pd.DataFrame:
+            partner_col = "pre_pt_root_id" if direction == "post" else "post_pt_root_id"
+            own_col = "post_pt_root_id" if direction == "post" else "pre_pt_root_id"
+            qf = self.client.materialize.tables[self.synapse_table](
+                **{own_col: self.root_id}
+            )
+            query_kwargs: dict[str, Any] = {
+                "split_positions": True,
+                "desired_resolution": self.desired_resolution,
+            }
+            if self.synapse_columns is not None:
+                query_kwargs["select_columns"] = self.synapse_columns
+            df = run_query(
+                qf,
+                live=is_live(self.mat_version),
+                timestamp=self.timestamp_for_consistency,
+                **query_kwargs,
+            )
+            # One combined mask, one copy: the two-step version walked the
+            # frame twice and materialized an intermediate copy of it.
+            # Autapses (partner == self) and unassigned partners (0) are
+            # both dropped.
+            keep = (df[partner_col] != 0) & (df[partner_col] != self.root_id)
+            df = df[keep].copy()
+            if df.attrs.get("timestamp"):
+                self.timestamp_used = str(df.attrs["timestamp"])
+            return df
+
         if cache is not None:
-            # Time the lookup *around* `get_with_layer` (not inside) so the
-            # GCS round-trip on an L2 promotion is captured rather than
+            # Time the lookup *around* the call (not inside) so the GCS
+            # round-trip on an L2 promotion is captured rather than
             # bleeding into the surrounding `synapse_query` outer timer.
             # The pre-fix version wrapped only the post-hit return, which
             # always logged 0ms and hid hundreds of ms of cold-pod L2 work.
             t0 = _time.perf_counter()
-            hit_layer = cache.get_with_layer(key)
+            value, layer = cache.get_or_fetch_with_layer(key, _fetch)
             elapsed_ms = (_time.perf_counter() - t0) * 1000.0
-            if hit_layer is not None:
-                value, _freshness, layer = hit_layer
+            if layer in ("l1", "l2"):
                 record_stage(
                     f"synapse_{layer}_hit[{direction}]", elapsed_ms, stages=stages,
                 )
-                return value
-        partner_col = "pre_pt_root_id" if direction == "post" else "post_pt_root_id"
-        own_col = "post_pt_root_id" if direction == "post" else "pre_pt_root_id"
-        qf = self.client.materialize.tables[self.synapse_table](**{own_col: self.root_id})
-        query_kwargs: dict[str, Any] = {
-            "split_positions": True,
-            "desired_resolution": self.desired_resolution,
-        }
-        if self.synapse_columns is not None:
-            query_kwargs["select_columns"] = self.synapse_columns
-        df = run_query(
-            qf,
-            live=is_live(self.mat_version),
-            timestamp=self.timestamp_for_consistency,
-            **query_kwargs,
-        )
-        df = df[df[partner_col] != 0].copy()
-        df = df[df[partner_col] != self.root_id].copy()  # drop autapses
-        if df.attrs.get("timestamp"):
-            self.timestamp_used = str(df.attrs["timestamp"])
-        if cache is not None:
-            cache.set(key, df)
-        return df
+            elif layer == "wait":
+                # Waited on another request's cold fetch. Distinct stage
+                # label so a wait isn't misread as this request's own
+                # CAVE latency.
+                record_stage(
+                    f"synapse_single_flight_wait[{direction}]",
+                    elapsed_ms,
+                    stages=stages,
+                )
+        else:
+            value = _fetch()
+
+        with self._synapse_memo_lock:
+            self._synapse_memo[direction] = value
+        return value
 
     def _aggregate(
         self,
@@ -224,9 +268,10 @@ class NeuronQuery:
              spatial features, summary payload, plot endpoints).
           2. Bulk `num_soma` decoration cache (cross-request): a single
              dict keyed by `(ds, mv, soma_table)` holds every root id's
-             soma row. Loaded by `lookup_decorations` for any
-             connectivity request, warmed via decoration warmup, and
-             survives pod restart via the L2 (GCS) layer.
+             soma row. Loaded by `lookup_decorations` on the first
+             connectivity request that needs it, refreshed in the
+             background while stale, and shared across pods (and across
+             restarts) via the L2 (GCS) layer.
           3. Per-cell CAVE fallback: only when the bulk cache hasn't
              been populated (e.g. a path that calls `soma_summary`
              without invoking `lookup_decorations` first, or a cold
@@ -627,11 +672,16 @@ def _apply_partner_cap(
 ) -> tuple[pd.DataFrame | None, pd.DataFrame | None, dict[str, Any], int, int]:
     """Truncate each direction to its top-`max_partners` by synapse count.
 
-    Applied BEFORE decoration enrichment, which is where the cost lives:
-    every partner id in these frames becomes a row to look up in each
-    decoration table and a record to merge dicts onto. A hub cell with
-    30k weak partners produced a multi-megabyte response of rows nobody
-    scrolls to — the tail is almost entirely 1-synapse partners.
+    This is a response-size / client-memory budget, not an abuse limit:
+    partner count is data-derived, not caller-controlled, and the synapse
+    query has already run by the time the cap applies. Decoration lookups
+    are bulk per-table caches (a dict lookup per partner, not a query), so
+    what a partner actually costs is the `_enrich_records` loop, JSON
+    serialisation, wire bytes and the browser table. The default
+    (`CDV_MAX_PARTNERS`, 20000) sits above the realistic range for
+    well-proofread cortical cells so ordinary cells are never truncated;
+    truncation removes the single-synapse tail, which count-based
+    analyses need, so the flags below must be surfaced when it fires.
 
     `_aggregate_inner` already returns rows sorted by `num_syn`
     descending, so the top-N is a `head()`. Both directions are capped

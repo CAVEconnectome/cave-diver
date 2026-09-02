@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-import pickle
 import time
 from unittest.mock import MagicMock
 
 import pytest
 
 from cave_data_viewer.api.services.blob_store import BlobStoreError, GcsBlobStore
+from cave_data_viewer.api.services.l2_codec import get_codec
 from cave_data_viewer.api.services.object_store import (
     CacheObjectStore,
     DocumentFormatError,
@@ -32,40 +32,68 @@ def _mock_transport(
     )
 
 
-def _build_store_with_mock_client() -> tuple[CacheObjectStore, MagicMock]:
+def _build_store_with_mock_client(
+    kind: str = "table",
+) -> tuple[CacheObjectStore, MagicMock]:
     """Helper: returns `(store, mock_blob)` where the store's lazy
     client is pre-injected as a mock so we can stub blob behavior.
     """
     blobs, _mock_bucket, mock_blob = _mock_transport()
-    store = CacheObjectStore("test-bucket", prefix="cache/", blobs=blobs)
+    store = CacheObjectStore("test-bucket", prefix="cache/", kind=kind, blobs=blobs)
     return store, mock_blob
 
 
 def test_object_name_tuple_key_url_encodes_each_part():
-    store = CacheObjectStore("b", prefix="cache/")
+    store = CacheObjectStore("b", prefix="cache/", kind="table")
     name = store._object_name(("ds", 1718, "aibs/cell_info"))
     # Slash inside a tuple element is percent-encoded so it doesn't
     # accidentally introduce a path separator.
-    assert name == "cache/ds/1718/aibs%2Fcell_info.pkl"
+    assert name == "cache/ds/1718/aibs%2Fcell_info.parquet"
 
 
 def test_object_name_string_key_single_segment():
-    store = CacheObjectStore("b", prefix="cache/synapse/")
+    store = CacheObjectStore("b", prefix="cache/synapse/", kind="synapse")
     name = store._object_name("abc123def456")
-    assert name == "cache/synapse/abc123def456.pkl"
+    assert name == "cache/synapse/abc123def456.parquet"
+
+
+def test_object_extension_follows_the_kinds_codec():
+    """The extension is the codec's, not a constant: a JSON kind writes
+    `.json` and a zip-packaged dataclass writes `.zip`, so an operator
+    poking at the bucket can open any object with the obvious tool."""
+    for kind, expected in (
+        ("table", ".parquet"),
+        ("synapse", ".parquet"),
+        ("unique_values", ".json"),
+        ("column_histograms", ".json"),
+        ("cell_id_universe", ".zip"),
+        ("spatial_features", ".zip"),
+    ):
+        store = CacheObjectStore("b", prefix="cache/", kind=kind)
+        assert store._object_name("k") == f"cache/k{expected}"
+
+
+def test_unknown_kind_fails_at_construction():
+    """Fail at build time rather than turning every write into a
+    swallowed encode error — a store with no codec would silently
+    disable L2 for that kind."""
+    from cave_data_viewer.api.services.l2_codec import CodecError
+
+    with pytest.raises(CodecError, match="no L2 codec"):
+        CacheObjectStore("b", prefix="cache/", kind="not_a_kind")
 
 
 def test_round_trip_get_returns_value_and_timestamp():
     store, mock_blob = _build_store_with_mock_client()
     # download_as_bytes returns whatever the matching set would have written
     fetched_at = time.time()
-    mock_blob.download_as_bytes.return_value = pickle.dumps(
-        ({"row1": 1}, fetched_at), protocol=5
+    mock_blob.download_as_bytes.return_value = get_codec("table").encode(
+        {1: {"cell_type": "L4"}}, fetched_at
     )
     result = store.get(("ds", 1, "tbl"))
     assert result is not None
     value, ts = result
-    assert value == {"row1": 1}
+    assert value == {1: {"cell_type": "L4"}}
     assert abs(ts - fetched_at) < 1e-6
 
 
@@ -95,18 +123,38 @@ def test_get_on_unexpected_error_returns_none_and_warns(caplog):
     assert any("gcs_get_failed" in r.message for r in caplog.records)
 
 
-def test_set_writes_pickle_bytes_via_upload():
+def test_set_writes_codec_encoded_bytes_via_upload():
     store, mock_blob = _build_store_with_mock_client()
-    store.set(("ds", 1, "tbl"), {"row1": 1}, fetched_at=12345.0)
+    store.set(("ds", 1, "tbl"), {1: {"cell_type": "L4"}}, fetched_at=12345.0)
     assert mock_blob.upload_from_string.called
     call_args = mock_blob.upload_from_string.call_args
     payload = call_args[0][0]  # first positional
-    value, ts = pickle.loads(payload)
-    assert value == {"row1": 1}
+    assert payload[:4] == b"PAR1"  # real parquet, not a pickle
+    value, ts = get_codec("table").decode(payload)
+    assert value == {1: {"cell_type": "L4"}}
     assert ts == 12345.0
-    # Content-type set so a future GCS-side viewer doesn't render the
-    # bytes as text.
-    assert call_args.kwargs.get("content_type") == "application/octet-stream"
+    # Content-type comes from the codec, so the object is self-describing
+    # in the bucket listing.
+    assert call_args.kwargs.get("content_type") == "application/vnd.apache.parquet"
+
+
+def test_set_swallows_encode_errors(caplog):
+    """A value the codec can't represent must not propagate — the L1
+    path already succeeded for the user, and nothing was written."""
+    store, mock_blob = _build_store_with_mock_client(kind="synapse")
+    with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
+        store.set("k", {"not": "a frame"}, fetched_at=1.0)  # must not raise
+    assert not mock_blob.upload_from_string.called
+    assert any("gcs_set_encode_failed" in r.message for r in caplog.records)
+
+
+def test_get_swallows_decode_errors(caplog):
+    """Garbage (or a prior-format object) in the bucket is a miss."""
+    store, mock_blob = _build_store_with_mock_client()
+    mock_blob.download_as_bytes.return_value = b"not a parquet file"
+    with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
+        assert store.get("k") is None
+    assert any("gcs_get_decode_failed" in r.message for r in caplog.records)
 
 
 def test_set_swallows_errors(caplog):
@@ -117,7 +165,7 @@ def test_set_swallows_errors(caplog):
     store, mock_blob = _build_store_with_mock_client()
     mock_blob.upload_from_string.side_effect = RuntimeError("503")
     with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
-        store.set("k", "v", fetched_at=time.time())  # must not raise
+        store.set("k", {1: {"c": "v"}}, fetched_at=time.time())  # must not raise
     assert any("gcs_set_failed" in r.message for r in caplog.records)
 
 

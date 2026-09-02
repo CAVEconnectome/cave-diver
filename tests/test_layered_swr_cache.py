@@ -433,6 +433,144 @@ def test_layered_immutable_cache_retention_dispatch():
     assert default_l2.set_calls[0][0] == "regular"
 
 
+# ----- stats() ---------------------------------------------------------------
+#
+# The observability endpoint renders every cache with one shape, so the
+# key set is part of the contract — not just the values.
+
+_STATS_KEYS = {
+    "entries",
+    "maxsize",
+    "hits_l1",
+    "hits_l2",
+    "misses",
+    "sets",
+    "l2_writes",
+    "l2_write_drops",
+    "single_flight_waits",
+}
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [
+        SwrCache(soft_ttl=10, hard_ttl=100),
+        ImmutableCache(),
+        LayeredSwrCache(soft_ttl=10, hard_ttl=100),
+        LayeredImmutableCache(),
+    ],
+    ids=["swr", "immutable", "layered_swr", "layered_immutable"],
+)
+def test_every_cache_reports_the_same_stats_keys(cache):
+    assert set(cache.stats()) == _STATS_KEYS
+
+
+def test_l1_only_cache_counts_hits_misses_and_sets():
+    cache = SwrCache(soft_ttl=10, hard_ttl=100, maxsize=8)
+    assert cache.get("absent") is None
+    cache.set("k", "v")
+    assert cache.get("k") == ("v", "fresh")
+    assert cache.get("k") == ("v", "fresh")
+    stats = cache.stats()
+    assert stats["entries"] == 1
+    assert stats["maxsize"] == 8
+    assert stats["hits_l1"] == 2
+    assert stats["misses"] == 1
+    assert stats["sets"] == 1
+    # An L1-only cache is structurally zero on the L2 fields.
+    assert stats["hits_l2"] == 0
+    assert stats["l2_writes"] == 0
+    assert stats["l2_write_drops"] == 0
+
+
+def test_hard_ttl_expiry_counts_as_a_miss():
+    cache = SwrCache(soft_ttl=1, hard_ttl=1)
+    cache.set_with_timestamp("k", "v", time.time() - 60)
+    assert cache.get("k") is None
+    assert cache.stats()["misses"] == 1
+    assert cache.stats()["hits_l1"] == 0
+
+
+def test_layered_stats_separate_l1_and_l2_hits():
+    l2 = FakeL2()
+    cache = LayeredSwrCache(soft_ttl=10, hard_ttl=100, l2=l2)
+    assert cache.get("cold") is None  # miss on both layers
+
+    l2.store["promoted"] = ("v", time.time() - 1)
+    assert cache.get("promoted") == ("v", "fresh")  # L2 hit
+    assert cache.get("promoted") == ("v", "fresh")  # now an L1 hit
+
+    stats = cache.stats()
+    assert stats["misses"] == 1
+    assert stats["hits_l2"] == 1
+    assert stats["hits_l1"] == 1
+    # A promotion is not a `set` — `set_with_timestamp` on the inner L1
+    # writes no L2 copy, so counting it would imply a write that never
+    # happened.
+    assert stats["sets"] == 0
+    assert stats["l2_writes"] == 0
+
+
+def test_layered_stats_count_l2_writes():
+    l2 = FakeL2()
+    cache = LayeredImmutableCache(l2=l2)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    stats = cache.stats()
+    assert stats["sets"] == 2
+    assert stats["l2_writes"] == 2
+    assert stats["l2_write_drops"] == 0
+
+
+class DroppingExecutor:
+    """Stand-in for a `BoundedExecutor` whose queue is full: `submit`
+    returns None and it advertises `dropped_count`."""
+
+    dropped_count = 3
+
+    def submit(self, fn):
+        return None
+
+
+def test_layered_stats_count_dropped_l2_writes():
+    l2 = FakeL2()
+    cache = LayeredImmutableCache(l2=l2, executor=DroppingExecutor())
+    cache.set("a", 1)
+    stats = cache.stats()
+    assert stats["sets"] == 1
+    assert stats["l2_writes"] == 0
+    assert stats["l2_write_drops"] == 1
+    # The value is still in L1 — a dropped L2 write costs a cross-pod
+    # share, never this pod's correctness.
+    assert cache.get("a") == (1, "fresh")
+    assert l2.set_calls == []
+
+
+def test_layered_stats_do_not_treat_a_plain_executor_as_dropping():
+    """`FakeExecutor.submit` returns None too. Only an executor that
+    advertises `dropped_count` may be read as having dropped a write."""
+    l2 = FakeL2()
+    cache = LayeredImmutableCache(l2=l2, executor=FakeExecutor())
+    cache.set("a", 1)
+    stats = cache.stats()
+    assert stats["l2_writes"] == 1
+    assert stats["l2_write_drops"] == 0
+
+
+def test_get_with_meta_l1_never_falls_through_to_l2():
+    """The decoration poll endpoint reads L1 only; a fall-through would
+    turn every timer-driven poll into a GCS round-trip."""
+    l2 = FakeL2()
+    l2.store["k"] = ("v", time.time() - 1)
+    cache = LayeredSwrCache(soft_ttl=10, hard_ttl=100, l2=l2)
+    assert cache.get_with_meta_l1("k") is None
+    assert l2.get_calls == []
+    # The layered read does promote, and then L1 has it.
+    assert cache.get("k") == ("v", "fresh")
+    meta = cache.get_with_meta_l1("k")
+    assert meta is not None and meta[0] == "v"
+
+
 # ----- Deprecation guard on the immutable=True flag --------------------------
 
 
@@ -447,3 +585,18 @@ def test_swr_cache_immutable_true_raises():
 def test_layered_swr_cache_immutable_true_raises():
     with pytest.raises(TypeError, match="LayeredImmutableCache"):
         LayeredSwrCache(soft_ttl=10, hard_ttl=100, immutable=True)
+
+
+def test_cold_get_or_fetch_counts_exactly_one_miss():
+    """The leader's internal L1 re-check is bookkeeping inside one
+    logical lookup — counting it would report two misses per cold key
+    and halve every reported hit rate."""
+    cache = SwrCache(soft_ttl=10, hard_ttl=100)
+    cache.get_or_fetch("k", lambda: "v")
+    stats = cache.stats()
+    assert stats["misses"] == 1
+    assert stats["sets"] == 1
+
+    layered = LayeredImmutableCache(l2=FakeL2())
+    layered.get_or_fetch("k", lambda: "v")
+    assert layered.stats()["misses"] == 1

@@ -62,6 +62,7 @@ from cachetools import TTLCache
 from .keys import is_live
 from .query_runner import run_query
 from .request_state import current_timestamp
+from .swr import SingleFlight
 
 logger = logging.getLogger("cdv.cell_id")
 
@@ -119,6 +120,11 @@ _CELL_TO_ROOT_LIVE_TTL = 5 * 60
 _cell_to_root_live: TTLCache = TTLCache(maxsize=10_000, ttl=_CELL_TO_ROOT_LIVE_TTL)
 
 _lock = threading.Lock()
+
+# Stampede protection for the no-app-context universe fetch. The app-cache
+# path gets the same guarantee from `LayeredImmutableCache.get_or_fetch`;
+# this covers tools/tests where there's no Flask app to hold the cache.
+_MODULE_UNIVERSE_FLIGHT = SingleFlight()
 
 
 @dataclass(frozen=True)
@@ -184,6 +190,11 @@ def _get_universe(
     ``cell_id_column``, caches them, opportunistically populates the
     ``_root_to_cell`` per-cell cache so future root-side lookups for
     these cells are free even if the universe entry ages out.
+
+    The first-miss fetch is single-flighted: it's a multi-second CAVE
+    query over the entire view, and concurrent misses on the same key
+    (a cold pod under load, or several tabs opening at once) would
+    otherwise each run their own copy.
     """
     # Cache key for the app cache. Includes `view` so different lookup
     # views (a future second namespace per datastack) get distinct
@@ -205,24 +216,83 @@ def _get_universe(
         cell_id_column,
     )
 
-    if app_cache is not None:
-        hit = app_cache.get(app_key)
-        if hit is not None:
-            value, _freshness = hit
-            return value
-
     # Fallback: module-level cache, used when there's no Flask context.
     fallback_key = (datastack, int(mat_version), view, kind, cell_id_column, "v3")
-    if app_cache is None:
-        with _lock:
-            hit_local = _universe_mat.get(fallback_key)
-            if hit_local is not None:
-                return hit_local
 
-    # Cold path: fetch the whole view. Materialized views don't support
-    # ``live_query`` and the lookup view is small (low-six-digits of rows
-    # for minnie65 scale; we've never seen a deployment where it pushes
-    # CAVE pagination), so a no-filter query is correct + efficient.
+    if app_cache is not None:
+        # `get_or_fetch` folds the hit check, the L2 consult and the
+        # cold fetch into one single-flighted call: the whole lookup view
+        # is a multi-second CAVE query, and before this every concurrent
+        # request that missed ran its own copy of it (the old code held
+        # the lock only around the write-back).
+        return app_cache.get_or_fetch(
+            app_key,
+            lambda: _fetch_universe(
+                client=client,
+                view=view,
+                kind=kind,
+                datastack=datastack,
+                cell_id_column=cell_id_column,
+            ),
+        )
+
+    with _lock:
+        hit_local = _universe_mat.get(fallback_key)
+    if hit_local is not None:
+        return hit_local
+    universe, _leader = _MODULE_UNIVERSE_FLIGHT.run(
+        fallback_key,
+        lambda: _fetch_universe_into_module_cache(
+            client=client,
+            view=view,
+            kind=kind,
+            datastack=datastack,
+            cell_id_column=cell_id_column,
+            fallback_key=fallback_key,
+        ),
+    )
+    return universe
+
+
+def _fetch_universe_into_module_cache(
+    *, client, view, kind, datastack, cell_id_column, fallback_key
+) -> CellUniverse:
+    """Leader body for the no-app-context path: re-check, fetch, store."""
+    with _lock:
+        hit = _universe_mat.get(fallback_key)
+    if hit is not None:
+        return hit
+    universe = _fetch_universe(
+        client=client,
+        view=view,
+        kind=kind,
+        datastack=datastack,
+        cell_id_column=cell_id_column,
+    )
+    with _lock:
+        _universe_mat[fallback_key] = universe
+    return universe
+
+
+def _fetch_universe(
+    *,
+    client,
+    view: str,
+    kind: str,
+    datastack: str,
+    cell_id_column: str,
+) -> CellUniverse:
+    """Query the whole lookup view and build the :class:`CellUniverse`.
+
+    Caller owns storage — this is the ``fetch`` half of a single-flighted
+    ``get_or_fetch``, so it must not write the universe cache itself. It
+    *does* prime the per-root reverse cache, which is per-pod scratch
+    rather than the cache being filled.
+    """
+    # Materialized views don't support ``live_query`` and the lookup view
+    # is small (low-six-digits of rows for minnie65 scale; we've never
+    # seen a deployment where it pushes CAVE pagination), so a no-filter
+    # query is correct + efficient.
     #
     # `desired_resolution=[1000, 1000, 1000]` asks CAVE to return
     # `pt_position` in micrometer units. That puts nucleus positions on
@@ -283,13 +353,6 @@ def _get_universe(
         cell_to_pos=cell_to_pos,
     )
 
-    # Write back. App cache (shared L1 + L2) is the primary; the
-    # module cache only matters when there's no app context.
-    if app_cache is not None:
-        app_cache.set(app_key, universe)
-    else:
-        with _lock:
-            _universe_mat[fallback_key] = universe
     # Opportunistically prime the per-root cache so reverse-only
     # lookups (e.g. the form-input flow on /neuron) hit warm without
     # needing the universe entry to still be live. This is per-pod
@@ -318,10 +381,10 @@ def _cached_universe_for_reverse_lookup(
 ) -> CellUniverse | None:
     """Read an already-cached materialized universe without fetching CAVE.
 
-    The key must exactly match :func:`_get_universe` and the shared cache-key
-    builder. The previous reverse path used only ``(datastack, mat_version)``;
-    no universe has ever been stored under that truncated key, so the
-    documented reverse fast path could never hit.
+    The key must be built exactly as :func:`_get_universe` builds it —
+    the full lookup identity ``(ds, mv, view, kind, cell_id_column)`` via
+    the shared key builder, or the ``"v3"``-suffixed module fallback. A
+    reverse lookup keyed on anything shorter silently never hits.
     """
     resolved = cfg.cell_id_lookup_resource()
     if resolved is None:
@@ -501,9 +564,9 @@ def root_ids_to_cell_ids(
     """Resolve current root ids → cell ids. Unmapped or ambiguous → None.
 
     Fast path: if the materialized universe for ``(datastack,
-    mat_version)`` is already loaded (cell_to_root caller, soma-table
-    warmup, or earlier reverse-driven load), serve from its inverse
-    dict — pure O(1) lookups, no CAVE call.
+    mat_version)`` is already loaded (an earlier forward lookup, or a
+    decoration cold fetch that back-populated the per-root cache), serve
+    from its inverse dict — pure O(1) lookups, no CAVE call.
 
     Slow path: query ``root_id_lookup_main_table`` filtered by the
     misses, fall through to ``root_id_lookup_alt_tables`` for anything
@@ -576,10 +639,15 @@ def root_ids_to_cell_ids(
     df = run_query(qf, live=live, timestamp=pinned_ts, split_positions=False)
     if not df.empty:
         df = df.drop_duplicates(subset=main.pt_root_column, keep=False)
-        for _, row in df.iterrows():
-            rid = int(row[main.pt_root_column])
+        # Column-wise zip, not `iterrows`: the latter materializes a
+        # Series per row (object-dtype boxing of every column) for a
+        # two-column read.
+        for rid, cid in zip(
+            df[main.pt_root_column].astype("int64").tolist(),
+            df[main.cell_id_column].astype("int64").tolist(),
+        ):
             if rid in fresh:
-                fresh[rid] = int(row[main.cell_id_column])
+                fresh[rid] = cid
 
     # Alt tables for any root ids still unmapped. Each alt names its
     # own filter column (default `pt_ref_root_id`) and payload column
@@ -606,10 +674,12 @@ def root_ids_to_cell_ids(
         if "pt_root_id" not in df.columns or "id" not in df.columns:
             continue
         df = df.drop_duplicates(subset="pt_root_id", keep=False)
-        for _, row in df.iterrows():
-            rid = int(row["pt_root_id"])
+        for rid, cid in zip(
+            df["pt_root_id"].astype("int64").tolist(),
+            df["id"].astype("int64").tolist(),
+        ):
             if rid in fresh and fresh[rid] is None:
-                fresh[rid] = int(row["id"])
+                fresh[rid] = cid
 
     # Cache successes AND known-unmapped (None) — saves repeated misses
     # for orphan root ids.

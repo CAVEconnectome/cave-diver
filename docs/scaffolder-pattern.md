@@ -49,7 +49,7 @@ Every scaffolder MUST support all three modes:
 
 Most scaffolder outputs are heavily commented YAMLs where each major block can be turned on independently. The convention is **prompt → comment-flip**:
 
-- Each major block in the output has a yes/no prompt: *"Enable cell-id lookup?"*, *"Configure decoration warmup?"*, etc.
+- Each major block in the output has a yes/no prompt: *"Enable cell-id lookup?"*, *"Enable synapse-table override block?"*, etc.
 - **Yes** → the block is rendered **uncommented**, with placeholder values the operator must fill in (`<TABLE NAME>`, `0` for ints, etc.).
 - **No** → the block is rendered **commented out**, with the same body and a leading prose comment explaining what it does and when to turn it on.
 
@@ -100,15 +100,17 @@ This section names the blocks each scaffolder's "feature toggle" prompts should 
 
 ### `scaffold_datastack.py`
 
-Seven prompts total: the name plus six yes/no toggles.
+Five prompts total: the name plus four yes/no toggles.
 
 1. **Datastack name** (free-text; filename basename).
 2. **Live mode enabled** — `--live-enabled / --no-live-enabled` boolean. Yes renders `live_mode: true`; no renders `live_mode: false`. Default no (public/release behavior).
 3. **Cell-id lookup** — emits the `cell_id_lookup` + `root_id_lookup_main_table` + `root_id_lookup_alt_tables` triple.
 4. **Synapse-table overrides** — emits the `synapse:` block (position prefix, aggregation rules). Usually no.
-5. **Decoration warmup** — emits the `decoration_warmup:` block.
-6. **Synapse warmup** — emits the `synapse_warmup:` block.
-7. **Feature explorer** — emits the `feature_explorer:` block. When yes, the "Next:" footer should still point at `scaffold_feature_explorer.py` as the next step.
+5. **Feature explorer** — emits the `feature_explorer:` block. When yes, the "Next:" footer should still point at `scaffold_feature_explorer.py` as the next step.
+
+There are no warmup toggles: the background warmer and its
+`decoration_warmup:` / `synapse_warmup:` blocks were removed. Caches fill
+from user traffic; a deployment needs only a GCS service account.
 
 The `cache_alias` field is a single line and doesn't justify its own toggle; leave it as a commented one-liner regardless.
 

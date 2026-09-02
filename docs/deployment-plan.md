@@ -321,6 +321,12 @@ the Helm/Terragrunt manifests are elsewhere). Mirror that split.
   `gs://<CDV_GCS_CACHE_BUCKET>`.
 - DNS + cert-manager wiring per environment.
 
+The repo-root `microns.env` / `v1dd.env` files are **local dev only**:
+they point at a shared scratch bucket under a `test/cache/` prefix
+(`CDV_GCS_CACHE_PREFIX=test/cache/`). Production bucket, prefix, and the
+matching lifecycle rules all come from Helm — never copy these values
+into a deployment.
+
 ### Cache warming — user traffic only
 
 There is no background warmer. The periodic one was removed along with

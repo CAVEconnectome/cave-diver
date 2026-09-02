@@ -93,9 +93,9 @@ def _reject_unknown_decoration_tables(ds: str, mat_version, tables: list[str]) -
     """Membership-check against the datastack's real table/view list.
 
     The per-datastack YAML has no allowlist of decoration tables — any
-    CAVE table can be attached, and `decoration_warmup.tables` is a
-    warming hint, not a permission list. So the authority is CAVE's own
-    table set, which `/datastacks/<ds>/tables` has already fetched and
+    CAVE table can be attached, and nothing in the config declares which
+    ones are permitted. So the authority is CAVE's own table set, which
+    `/datastacks/<ds>/tables` has already fetched and
     cached under `dcv_table_meta_cache` (the SPA always loads it before
     it can offer a decoration picker).
 

@@ -41,12 +41,13 @@ plain-vanilla single-pod deployment.
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `CDV_PORT` | int | `8000` (Docker), `5001` (`run_api.py`) | Bind port. Docker image's gunicorn CMD reads this; the dev runner reads this. |
+| `CDV_HOST` | string (interface) | `127.0.0.1` | **`run_api.py` only** — gunicorn in the image binds its own address. The dev server binds loopback: `app.run` has no request limits and, in debug, an interactive console, so `0.0.0.0` would put that on every interface of the machine. Widen it deliberately (e.g. inside a container). |
 | `CDV_WORKERS` | int | `1` | Gunicorn worker count. **Leave at 1.** The SWR ticket/poll flow is per-process — a ticket minted in worker A isn't visible to worker B, so a poll that lands on the wrong worker reports "no such ticket". The GCS L2 cache covers cross-pod and cross-restart sharing (cold workers promote from L2 in ~30 ms instead of refetching from CAVE), but ticket locality is still per-process. Multi-pod scaling uses sticky-session ingress; within a pod, stay single-worker. |
 | `CDV_THREADS` | int | `8` | Per-pod Gunicorn `gthread` concurrency. Scale CPU/memory and pod count around this value; do not substitute additional worker processes. |
 | `CDV_TIMEOUT` | int (seconds) | `120` | Gunicorn worker timeout. Sized for cold CAVE fetches on heavily-connected neurons (synapse + cell-type + soma fetches can stack to 30s+ on first request). |
 | `CDV_GRACEFUL_TIMEOUT` | int (seconds) | `90` | Gunicorn's graceful worker-shutdown window. The Kubernetes pod termination grace must be longer (the chart defaults to 120s) so the worker-exit hook still has time to stop refreshers and drain pending GCS writes. |
 | `CDV_SPA_DIR` | path | `frontend/dist` (relative to `WORKDIR`) | Where the built React SPA lives. Override if you've built into a non-default path. |
-| `CDV_CORS_ORIGINS` | comma-separated list | `http://localhost:5173` | Allowed cross-origin origins for the API. Vite dev server is the local-dev default; production deployments override with the public frontend origin(s). |
+| `CDV_CORS_ORIGINS` | comma-separated list | *(empty — CORS disabled)* | Allowed cross-origin origins for the API. **Empty by default:** the deployed SPA is same-origin (Flask serves `frontend/dist` under the same prefix), so `CORS(...)` is not installed at all unless this is set. A default that echoed a dev origin back with `supports_credentials` was a cookie-theft surface nobody asked for. Local dev sets `CDV_CORS_ORIGINS=http://localhost:5173` only if it wants to bypass the Vite proxy. |
 | `CDV_SPELUNKER_URL` | URL | `https://spelunker.cave-explorer.org` | Base URL the backend uses when minting Neuroglancer links. |
 
 ## Auth
@@ -55,6 +56,7 @@ plain-vanilla single-pod deployment.
 |---|---|---|---|
 | `CDV_DEV_AUTH_BYPASS` | bool | `false` | Skip middle-auth-client checks on every endpoint. **Never** set this in a production deployment — it bypasses the entire user-auth boundary. Local dev only. Truthy values: `1`, `true`, `yes`, `on`. |
 | `GLOBAL_SERVER` | host or URL | unset | Standard middle-auth-client / CAVEclient discovery env var. The app reads it as a fallback for `CDV_GLOBAL_SERVER_ADDRESS` so middle-auth and CDV share one source of truth. |
+| `AUTH_DISABLED` | bool | unset | **middle-auth-client's own switch — not supported here.** `AUTH_DISABLED=true` makes every `@auth_required` a silent no-op. Setting it *without* `CDV_DEV_AUTH_BYPASS` **fails startup** with a `RuntimeError`: two independent ways to turn off auth is one too many, and an operator who copied it from another service's manifest would ship an unauthenticated deployment with nothing in CDV's own config surface hinting at it. Unset it for a real deployment, or set `CDV_DEV_AUTH_BYPASS=1` if a local dev server was the intent. |
 
 No service-side CAVE credential exists. Every CAVE query is made with the
 requesting user's token, so a deployment mounts no cave-secret and the
@@ -68,26 +70,35 @@ needs GCS ADC alone; it constructs no CAVE client either.
 ## Configuration directories
 
 The app loads YAML config from a repo-relative `config/` tree (the
-`/app/config` bind-mount target inside the Docker image). Each
-sub-area also has an override env var for layering deployment-specific
-YAMLs on top.
+`/app/config` bind-mount target inside the Docker image). That candidate
+counts only when `config/` exists **and** contains a `datastacks/`
+subdirectory — in a wheel install the same relative path resolves to
+`<site-packages>/config`, which may belong to some unrelated
+distribution. Each sub-area also has an override env var for layering
+deployment-specific YAMLs on top.
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `CDV_FEATURE_TABLES_BASE_URI` | URI (`file://`, `gs://`) | `file://<repo>/config/` | Base for the feature-table catalog. The loader joins this with `feature_tables/<datastack>/` to find per-datastack feature-table YAMLs. Default points at the repo's `config/`; override with `gs://my-bucket/` to host the catalog in GCS. Trailing slash optional. |
 | `CDV_CONTENT_BASE_URI` | URI (`file://`, `gs://`) | unset | Base for deployment-independent dataset content. RecipeRegistry joins this with `recipes/<datastack>/` and overlays those YAMLs on deployment-backed recipes by id. Unset means deployment recipes only. Trailing slash optional. |
-| `CDV_DATASTACK_CONFIG_DIR` | dir path | unset | Extra datastack YAMLs. Each `<ds>.yaml` here wins over the same-named file under `<repo>/config/datastacks/`. Useful for ConfigMap injection. |
-| `CDV_ALIGNED_VOLUME_CONFIG_DIR` | dir path | unset | Same pattern, for `aligned_volumes/<av>.yaml`. |
+| `CDV_DATASTACK_CONFIG_DIR` | dir path | unset | Extra datastack YAMLs. Names the directory that **holds the `<ds>.yaml` files** (`config_minnie/datastacks`, not `config_minnie`). Values here **deep-merge onto** the same-named file under `<repo>/config/datastacks/` — later wins per key, nested mappings merge, lists replace. Useful for ConfigMap injection. |
+| `CDV_ALIGNED_VOLUME_CONFIG_DIR` | dir path | unset | Same pattern and same merge semantics, for `aligned_volumes/<av>.yaml`. |
+| `CDV_ALLOW_EMPTY_CONFIG` | bool | `false` | Boot with no datastack YAML found anywhere. By default the app **refuses to start** in that state — an empty picker reads to an operator as "the app is broken" rather than "the config mount is missing" — and the error names the directories searched and the env var to set. Set truthy only when an empty picker is genuinely intended. |
 | `CDV_RECIPES_CONFIG_DIR` | dir path | unset | Built-in recipes override. Replaces (not merges) the per-datastack list under `<repo>/config/recipes/<ds>/`. |
 | `CDV_EXAMPLES_CONFIG_DIR` | dir path | unset | Operator examples override. Same replace-not-merge semantics as recipes. |
 | `CDV_LINK_TEMPLATE_DIR` | dir path | unset | Extra `templates/links/*.yaml` (Neuroglancer link templates). Searched after the built-in templates. |
 | `CDV_PLOT_TEMPLATE_DIR` | dir path | unset | Extra `templates/plots/*.yaml` (PlotSpec definitions). Searched after the built-in templates. |
 | `CDV_DEFAULT_DATASTACK` | string | unset | Initial selection for the SPA picker. Only a hint; the SPA also honors `?ds=` in the URL. |
 
-The image ships no bundled YAMLs (see [Dockerfile](../Dockerfile)
-preamble) — without a `config/` bind-mount the picker is empty by
-design. The `CDV_*_CONFIG_DIR` overrides exist for layered deployment
-scenarios (K8s ConfigMap-per-datastack) on top of the base mount.
+The image and the wheel ship no bundled YAMLs (see
+[Dockerfile](../Dockerfile) preamble) — without a `config/` bind-mount
+there is nothing to load, and startup fails unless
+`CDV_ALLOW_EMPTY_CONFIG=1`. The repository's `config_minnie/` and
+`config_v1dd/` bundles are **examples**: the runtime does not read them
+unless `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR` point
+at their leaf directories. The `CDV_*_CONFIG_DIR` overrides also serve
+layered deployment scenarios (K8s ConfigMap-per-datastack) on top of a
+base mount.
 
 ## GCS storage and L2 cache
 
@@ -106,6 +117,20 @@ Standard Google-library env vars also apply when the L2 cache or a `gs://`
 feature-table/recipe catalog is in use: `GOOGLE_APPLICATION_CREDENTIALS` for
 service-account keyfile auth, etc. These are read by `google-cloud-storage`
 directly, not by CDV.
+
+## Upstream timeouts and request limits
+
+Safety nets, not tuning knobs. Each bounds a failure mode that
+otherwise consumes a worker thread indefinitely.
+
+| Variable | Type | Default | Notes |
+|---|---|---|---|
+| `CDV_CAVE_CONNECT_TIMEOUT_SECONDS` | float (seconds) | `10` | Socket **connect** timeout for every CAVE call. Bounds the unreachable / black-holed host, not a slow-but-alive query. Mirrored as a module-level default in `cave.py` (read from the same env var) because the global session hook there runs at import, before any app exists. |
+| `CDV_CAVE_READ_TIMEOUT_SECONDS` | float (seconds) | `300` | Socket **read** timeout for CAVE calls. Deliberately generous: a cold synapse fetch on a heavily-connected neuron legitimately takes tens of seconds. |
+| `CDV_GCS_TIMEOUT_SECONDS` | float (seconds) | `60` | Per-call GCS HTTP timeout. Consumed directly from the environment by `services/blob_store.py`, which is deliberately Flask-free. |
+| `CDV_GCS_RETRY_DEADLINE_SECONDS` | float (seconds) | `30` | Total wall-clock budget for a GCS call's retries. Also read directly by `services/blob_store.py`. Keeps a flapping bucket from turning one cache read into a multi-minute stall. |
+| `CDV_MAX_CONTENT_LENGTH_BYTES` | int (bytes) | `16777216` (16 MiB) | Request-body ceiling, wired into Flask's `MAX_CONTENT_LENGTH`. Every POST body in this API is a list of ids or a small filter spec; a 10k-id lasso is ~200 KB, so this is orders of magnitude above any legitimate one and stops an unbounded upload from being buffered into a worker thread. |
+| `CDV_MAX_PARTNERS` | int | `20000` | Per-direction partner ceiling on `/connectivity`. A hub cell's long tail is almost all one-synapse partners nobody scrolls to, and each one costs a decoration lookup and a wire record. See `services/neuron.py::_apply_partner_cap`. |
 
 ## Cache TTLs
 
@@ -157,9 +182,16 @@ identical in spirit but skip the type coercion (all string-valued):
 - `CDV_FEATURE_TABLES_BASE_URI` — URI string, normalized to end in `/`.
 - `CDV_SPA_DIR` — path string.
 - `CDV_RECIPES_CONFIG_DIR`, `CDV_EXAMPLES_CONFIG_DIR` — directory paths.
-- `CDV_PORT`, `CDV_WORKERS`, `CDV_THREADS`, `CDV_TIMEOUT`,
+- `CDV_ALLOW_EMPTY_CONFIG` — bool, read at startup by the
+  config-presence check.
+- `CDV_GCS_TIMEOUT_SECONDS`, `CDV_GCS_RETRY_DEADLINE_SECONDS` — floats,
+  read at import by `services/blob_store.py` (deliberately Flask-free).
+- `AUTH_DISABLED` — middle-auth-client's own switch; read only to
+  **reject** it (see Auth above).
+- `CDV_PORT`, `CDV_HOST`, `CDV_WORKERS`, `CDV_THREADS`, `CDV_TIMEOUT`,
   `CDV_GRACEFUL_TIMEOUT` — runtime knobs read by the
-  Dockerfile's gunicorn CMD and by `run_api.py`.
+  Dockerfile's gunicorn CMD and by `run_api.py` (`CDV_HOST` by
+  `run_api.py` alone).
 
 ## Worked examples
 
@@ -169,12 +201,19 @@ identical in spirit but skip the type coercion (all string-valued):
 CDV_DEV_AUTH_BYPASS=1 \
 CDV_PORT=5001 \
 GLOBAL_SERVER=global.daf-apis.com \
+CDV_DATASTACK_CONFIG_DIR=config_minnie/datastacks \
+CDV_ALIGNED_VOLUME_CONFIG_DIR=config_minnie/aligned_volumes \
 uv run python run_api.py
 ```
 
-`config/` in the repo is the live config source. Edits hot-reload (the
-loader is mtime-keyed; no server restart needed for datastack /
-aligned-volume YAML edits).
+A source checkout ships **no** `config/` directory — the example bundles
+`config_minnie/` and `config_v1dd/` are not on any load path unless the
+two `CDV_*_CONFIG_DIR` vars point at them (note they name the *leaf*
+`datastacks/` / `aligned_volumes/` directories). Without them the picker
+is empty and startup fails unless `CDV_ALLOW_EMPTY_CONFIG=1`. Whichever
+directories are in play, edits hot-reload — the loader is mtime-keyed,
+so no server restart is needed for datastack / aligned-volume YAML
+edits.
 
 ### Minimum-viable Docker run
 
@@ -223,8 +262,9 @@ volumeMounts:
     mountPath: /etc/cdv/datastacks-overlay
 ```
 
-The overlay wins per `<ds>.yaml` collision; datastacks present only in
-the base mount remain visible. Same pattern works for
+On a `<ds>.yaml` collision the overlay's keys merge onto the base
+document rather than replacing it, so an overlay only has to state what
+it changes; datastacks present only in the base mount remain visible. Same pattern works for
 `CDV_ALIGNED_VOLUME_CONFIG_DIR`, `CDV_RECIPES_CONFIG_DIR`, etc.
 
 ## Build-time only

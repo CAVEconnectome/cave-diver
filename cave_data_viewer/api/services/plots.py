@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import yaml
@@ -1561,14 +1562,94 @@ _DIRECTION_OUT_ONLY = "out only"    # n_syn_out > 0, n_syn_in == 0
 _DIRECTION_RECIP = "reciprocal"     # both > 0
 
 
-def _direction_class(row) -> str:
-    has_in = (row.get("n_syn_in") or 0) > 0
-    has_out = (row.get("n_syn_out") or 0) > 0
-    if has_in and has_out:
-        return _DIRECTION_RECIP
-    if has_in:
-        return _DIRECTION_IN_ONLY
-    return _DIRECTION_OUT_ONLY
+def _attach_lookup_columns(
+    df: pd.DataFrame,
+    keys: pd.Series,
+    lookup: dict[int, dict],
+    *,
+    drop: set[str] | None = None,
+    keep: set[str] | None = None,
+    ensure: set[str] | None = None,
+) -> None:
+    """Materialize a `{key: {column: value}}` lookup as columns on `df`.
+
+    Replaces one `df[key_col].map(lambda k: lookup.get(k, {}).get(col))`
+    per attached column. That did `n_rows × n_columns` dict lookups
+    routed through pandas' per-element callback machinery, and re-derived
+    the int64 key column on every one of them. Here the row dict is
+    resolved once per row and each column is filled with a single tight
+    pass, so the dictionary work drops to `n_rows` lookups total.
+
+    Column order is the lookup's first-seen key order — the previous code
+    iterated a `set`, i.e. no defined order at all.
+
+    Each column is assigned as a plain Python list so pandas applies the
+    same dtype inference `Series.map` did — an all-present integer
+    column stays int64, one with gaps becomes float64/NaN, strings stay
+    object. Pivoting the lookup through `DataFrame.from_dict` instead
+    would *not* be equivalent: it coerces `1` to `1.0` on any column with
+    a missing entry even under `dtype=object`, and both plot-kind
+    auto-selection and the histogram binner read these dtypes back.
+
+    `drop` removes columns from the attach set; `keep` restricts it;
+    `ensure` names columns that must exist even when no row supplies them
+    (attached as all-``None``).
+    """
+    ensure = ensure or set()
+    if not lookup:
+        for col in sorted(ensure):
+            df[col] = None
+        return
+
+    rows = [lookup.get(key) for key in keys.to_numpy()]
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in lookup.values():
+        for col in row:
+            if col in seen:
+                continue
+            seen.add(col)
+            if drop and col in drop:
+                continue
+            if keep is not None and col not in keep:
+                continue
+            columns.append(col)
+
+    for col in columns:
+        df[col] = pd.Series(
+            [None if row is None else row.get(col) for row in rows],
+            index=df.index,
+        )
+    for col in sorted(ensure.difference(columns)):
+        df[col] = None
+
+
+def _direction_classes(df: pd.DataFrame) -> np.ndarray:
+    """Direction-class bucket per row of the unified partners frame.
+
+    Vectorized replacement for a `df.apply(..., axis=1)` that built a
+    Series per row — on a 5K-partner frame that dominated the plot's
+    frame-build time.
+
+    Semantics preserved exactly: a missing column, a null, and a zero all
+    mean "no synapses in that direction" (the old code's `row.get(c) or 0`
+    treated None as 0, and NaN failed the subsequent `> 0` test).
+    Returns an object array of plain `str` so the column's dtype matches
+    what `apply` produced and downstream categorical handling is
+    unchanged.
+    """
+    def _positive(column: str) -> np.ndarray:
+        if column not in df.columns:
+            return np.zeros(len(df), dtype=bool)
+        values = pd.to_numeric(df[column], errors="coerce")
+        return values.fillna(0).to_numpy(dtype="float64") > 0
+
+    has_in = _positive("n_syn_in")
+    has_out = _positive("n_syn_out")
+    choices = np.array(
+        [_DIRECTION_RECIP, _DIRECTION_IN_ONLY, _DIRECTION_OUT_ONLY], dtype=object
+    )
+    return choices[np.where(has_in & has_out, 0, np.where(has_in, 1, 2))]
 
 
 def _apply_scope_filter(df: pd.DataFrame, scope: str) -> pd.DataFrame:
@@ -1760,7 +1841,7 @@ def resolve_plot(
             # 'out only', 'reciprocal'). With panel scope=both, this lets the
             # user split a single chart by direction visually.
             if not df.empty:
-                df["direction"] = df.apply(_direction_class, axis=1)
+                df["direction"] = _direction_classes(df)
 
     # Single row-context handle for everything downstream that previously
     # reached for `nq.datastack` / `nq.mat_version`. Both contexts expose
@@ -1830,11 +1911,19 @@ def resolve_plot(
     # embedding_cells path has already merged decoration columns inside
     # FeatureTableQuery.frame(), so this branch is skipped wholesale there.
     needs_decoration = nq is not None and bool(nq.soma_table or decoration_tables)
+    # Hoisted once. Every attachment below (decorations, intrinsic spatial
+    # features, per-direction spatial features) keys on the int64 root_id;
+    # the previous code re-ran `df["root_id"].astype(int)` inside each of
+    # ~30 per-column expressions, which on a 5K-partner frame is 30 full
+    # casts of the same column.
+    root_ids_int = (
+        df["root_id"].astype("int64") if "root_id" in df.columns else None
+    )
     if needs_decoration:
         from .decoration import lookup_decorations
         # Pass the datastack's soma_table so num_soma / cell_id columns are
-        # available as bar-plot grouping targets. The SWR + warmup machinery
-        # means the second request hits the cached soma snapshot instantly.
+        # available as bar-plot grouping targets. The SWR machinery means
+        # the second request hits the cached soma snapshot instantly.
         with timer("lookup_decorations"):
             served, _groups, _reval = lookup_decorations(
                 client_factory=client_factory,
@@ -1842,7 +1931,9 @@ def resolve_plot(
                 mat_version=nq.mat_version,
                 soma_table=nq.soma_table,
                 soma_root_id_column=nq.soma_root_id_column,
-                root_ids=df["root_id"].astype(int).tolist(),
+                root_ids=(
+                    root_ids_int.tolist() if root_ids_int is not None else []
+                ),
                 decoration_tables=decoration_tables or [],
             )
         # Each served record's keys are namespaced as `<table>.<col>` for
@@ -1851,20 +1942,14 @@ def resolve_plot(
         # `pt_position` is internal scaffolding for the spatial computation
         # below — drop it from the column materialization so it doesn't leak
         # into the figure as an array-valued column.
-        # The materialization is one root-id-keyed `.map(...)` per attached
-        # column; cheap each but with 20+ decoration columns × 5K partners
-        # the loop has shown up as a multi-hundred-ms tail. Timed so it's
-        # visible in the request log.
-        if served:
+        if served and root_ids_int is not None:
             with timer("attach_decoration_columns"):
-                all_keys: set[str] = set()
-                for rec in served.values():
-                    all_keys.update(rec.keys())
-                all_keys.discard("pt_position")
-                for k in all_keys:
-                    df[k] = df["root_id"].astype(int).map(
-                        lambda rid, _k=k: served.get(rid, {}).get(_k)
-                    )
+                _attach_lookup_columns(
+                    df,
+                    root_ids_int,
+                    served,
+                    drop={"pt_position"},
+                )
 
     # Apply cell filters AFTER decoration columns are materialized — predicates
     # reference `<table>.<col>` which only exists post-merge. Stash the pre/post
@@ -1923,32 +2008,35 @@ def resolve_plot(
             intrinsic_specs = [s for s in manifest if s.scope == "partner_intrinsic"]
             per_direction_specs = [s for s in manifest if s.scope == "partner_per_direction"]
 
-            # Intrinsic columns: same value for both directions.
-            for spec_entry in intrinsic_specs:
-                col = spec_entry.name
-                df[col] = df["root_id"].astype(int).map(
-                    lambda rid, _c=col: spatial_features.intrinsic.get(rid, {}).get(_c)
+            # Intrinsic columns: same value for both directions. One
+            # DataFrame reindex over the whole intrinsic dict beats one
+            # dict-of-dicts `.map` per column.
+            wanted_intrinsic = {s.name for s in intrinsic_specs}
+            if wanted_intrinsic and root_ids_int is not None:
+                _attach_lookup_columns(
+                    df,
+                    root_ids_int,
+                    spatial_features.intrinsic,
+                    keep=wanted_intrinsic,
+                    ensure=wanted_intrinsic,
                 )
 
             # Per-direction columns. Mirror the SPA's unified-table schema: on
             # `partners_both` they appear as `<col>_in` / `<col>_out`; on a
             # single-direction source they appear as plain `<col>`.
             def _attach_per_direction(col_name: str, lookup_in: dict, lookup_out: dict) -> None:
+                # `Series.map(dict)` is a hash-join in pandas, not a
+                # per-element Python callback — same result as the old
+                # lambda, without the interpreter round-trip per row.
                 if source == "partners_both":
                     if lookup_in:
-                        df[f"{col_name}_in"] = df["root_id"].astype(int).map(
-                            lambda rid, _l=lookup_in: _l.get(rid)
-                        )
+                        df[f"{col_name}_in"] = root_ids_int.map(lookup_in)
                     if lookup_out:
-                        df[f"{col_name}_out"] = df["root_id"].astype(int).map(
-                            lambda rid, _l=lookup_out: _l.get(rid)
-                        )
+                        df[f"{col_name}_out"] = root_ids_int.map(lookup_out)
                 else:
                     lookup = lookup_in if source == "partners_in" else lookup_out
                     if lookup:
-                        df[col_name] = df["root_id"].astype(int).map(
-                            lambda rid, _l=lookup: _l.get(rid)
-                        )
+                        df[col_name] = root_ids_int.map(lookup)
 
             _attach_per_direction(
                 "median_dist_to_target_soma",

@@ -3,8 +3,8 @@
 Each datastack the SPA exposes is described by a YAML file. This file is
 where an operator declares everything that varies between deployments
 of the same backend: which materialization modes are exposed, how the
-cell-id input wires up, what gets pre-warmed in cache, and the
-operator-curated *tours* (examples and recipes) that appear on the
+cell-id input wires up, which cache namespace the datastack shares, and
+the operator-curated *tours* (examples and recipes) that appear on the
 landing page.
 
 This document is the reference for that file. The schema is defined in
@@ -30,8 +30,8 @@ holds the data. A datastack from a different cluster will authenticate
 fine against the global auth service, but the materialize /
 chunkedgraph / image services it points at belong to a different
 ingress — so partner queries land on the wrong cluster, and per-pod
-caches, periodic warmer, GCS L2, and per-origin recipe storage all
-become misaligned with the data the user actually sees.
+caches, the GCS L2 cache, and per-origin recipe storage all become
+misaligned with the data the user actually sees.
 
 Example: a deployment at `cdv.minnie.daf-apis.com` should ship YAMLs
 for `minnie65_public`, `minnie65_phase3_v1`, etc. — not
@@ -48,24 +48,73 @@ against an expected value, fail on mismatch).
 
 ## Where the YAML lives
 
-The loader checks two locations (last wins on conflict):
+The loader checks two locations, in order:
 
-1. **Runtime config root** — `config/datastacks/<datastack>.yaml`. In the
-   container this is `/app/config/datastacks/`, supplied by a deployment
-   mount. The image and wheel contain no built-in deployment config.
+1. **Runtime config root** — `<repo>/config/datastacks/<datastack>.yaml`.
+   In the container this is `/app/config/datastacks/`, supplied by a
+   deployment mount. The image and wheel contain no built-in deployment
+   config. This candidate is used only when `<repo>/config/` exists *and*
+   contains a `datastacks/` subdirectory — in a wheel install the same
+   path resolves to `<site-packages>/config`, which is not ours.
 2. **Operator override** — `$CDV_DATASTACK_CONFIG_DIR/<datastack>.yaml`,
-   if the env var is set. Wins over the runtime config root, so a
-   deployment can ship its own datastack configs without forking the
-   package.
+   if the env var is set. The variable names the directory that *holds
+   the YAML files* — `config_minnie/datastacks`, not `config_minnie`.
+   `CDV_ALIGNED_VOLUME_CONFIG_DIR` works the same way for
+   `aligned_volumes/`.
 
 Cache is keyed on the mtimes of all candidate paths, so editing any of
 them in dev invalidates the entry on the next request — no server
 restart.
 
+### Overrides merge; they do not replace
+
+Both locations are read and their YAML **documents are deep-merged in
+that order** before a single validation pass. The rules, per key:
+
+- later document wins;
+- nested mappings merge recursively;
+- **lists are replaced, never concatenated** — an override that names
+  `synapse.columns` states the entire projection, and
+  `root_id_lookup_alt_tables: []` genuinely clears the list;
+- an explicit `null` in the override is a value like any other and
+  replaces the base entry.
+
+So a deployment override only has to state what it changes:
+
+```yaml
+# <repo>/config/datastacks/minnie65_public.yaml   (base)
+live_mode: false
+cache_alias: minnie65_phase3_v1
+cell_id_lookup:
+  kind: view
+  name: nucleus_detection_lookup_v1
+synapse:
+  position_prefix: ctr_pt
+  columns: [id, pre_pt_root_id, post_pt_root_id, ctr_pt_position, size]
+```
+
+```yaml
+# $CDV_DATASTACK_CONFIG_DIR/minnie65_public.yaml  (override)
+synapse:
+  position_prefix: anchor_pt
+```
+
+Effective config: `position_prefix: anchor_pt`, and **everything else
+survives** — `live_mode`, `cache_alias`, `cell_id_lookup`, and the
+five-entry `synapse.columns` list from the base. (Before this merge
+behaviour existed, the override replaced the whole document and the
+datastack silently lost its cell-id lookup.)
+
+The same merge applies to `aligned_volumes/<aligned_volume>.yaml`.
+
+### Empty and missing configuration
+
 A directly requested datastack with no YAML falls back to schema defaults, but
-it is not listed in the SPA picker. A deployment with no datastack YAMLs starts
-successfully with an empty picker; `cdv-check-config` treats that as an error by
-default so a missing mount cannot pass CI unnoticed.
+it is not listed in the SPA picker. `cdv-check-config` treats a bundle with no
+datastack YAML as an error by default so a missing mount cannot pass CI
+unnoticed, and the service refuses to start with no datastack YAML anywhere
+unless `CDV_ALLOW_EMPTY_CONFIG=1` is set — the error names the directories it
+searched and the env var to set.
 
 ## Top-level structure
 
@@ -76,7 +125,6 @@ default so a missing mount cannot pass CI unnoticed.
 | `cell_id_lookup` | `CellIdLookup?` | `null` | optional | Discriminated block (`kind: view\|table`, `name: <resource>`, `cell_id_column: <name>`) naming a CAVE resource that maps cell_id → root_id. Forward direction of the cell-id ↔ root_id lookup. |
 | `root_id_lookup_main_table` | `RootIdLookupTable?` (or bare string) | `null` | optional | Primary annotation table for the reverse direction (root_id → cell_id). Bare string accepted as shorthand for the default-column block. |
 | `root_id_lookup_alt_tables` | `[RootIdLookupAltTable]` (or `[string]`) | `[]` | optional | Additional annotation tables walked after the main table for the reverse lookup, typically for cells whose primary annotation has been split or merged out. Mix of bare strings and blocks is supported. |
-| `decoration_warmup` | `DecorationWarmup?` | `null` (off) | optional | Periodic background refresh of decoration tables. K8s/HPA users probably want this on; dev users almost never. |
 | `feature_explorer` | `FeatureExplorerConfig?` | `null` | optional | Enables /explore for this datastack. Block contains `enabled: bool` + optional `cell_id_source_table: string?`. The embedding catalog directory is computed from `CDV_FEATURE_TABLES_BASE_URI` + the datastack name — no per-datastack manifest URI to configure. |
 
 Nothing in this list is *required* — a strictly empty YAML is valid.
@@ -138,7 +186,8 @@ description: >
 
 **Comments.** YAML comments (`#`) are stripped at load time and don't
 reach the SPA. Use them liberally to document operator decisions ("we
-warm aibs_metamodel_celltypes_v661 because it's loaded by every tour").
+alias this datastack's cache onto minnie65_phase3_v1 because they are
+the same underlying volume").
 
 **Stringified int64s.** Anywhere a root_id appears (only in `examples`
 right now), wrap it in quotes — `"864691135571440006"`. Root ids
@@ -346,88 +395,32 @@ materialized but the forward view is.
 
 ---
 
-## `decoration_warmup` — periodic background refresh
+## Cache warming — there is no background warmer
 
-```yaml
-decoration_warmup:
-  enabled: false              # OFF by default
-  cell_type_tables:
-    - aibs_metamodel_celltypes_v661
-  warm_soma_table: true
-  interval_seconds: 3600      # one hour
-  startup_delay_seconds: 180  # three minutes
-```
+Earlier versions of this schema carried `decoration_warmup:` and
+`synapse_warmup:` blocks that scheduled periodic background refreshes.
+**Both are gone**, along with the service-account CAVE credential they
+depended on (`~/.cloudvolume/secrets/cave-secret.json`). A datastack
+YAML that still declares them logs an "ignoring unknown field" warning
+at load and is otherwise inert — delete the blocks.
 
-Type: `DecorationWarmup?`. Default: `null` (off).
+What replaced them:
 
-Schedules a background job per registered table that re-fetches
-`(datastack, latest_valid_mat_version, table)` on a fixed interval and
-writes the result into the SwrCache. Without warming, the first user
-to ask for a decoration table after server start (or after a cache
-expiry) waits for the cold fetch — for a 50k-row cell-type table on a
-slow link that's tens of seconds. With warming, the cache is always
-fresh by the time anyone asks.
+- **Caches fill from user traffic.** The first request for a given
+  `(datastack, mat_version, table)` pays the cold CAVE fetch;
+  stale-while-revalidate keeps every later request fast and refreshes in
+  the background off the *requesting user's* token.
+- **The GCS L2 cache carries the value across pods**, so a cold pod
+  promotes an existing entry in ~30ms rather than re-querying CAVE. See
+  [cache-lifecycle.md](./cache-lifecycle.md).
+- **`cdv-warm-cache` still exists**, but it only *marks* a mat version
+  long-lived in GCS (which moves its cache entries into the long-retention
+  partition). It does not pre-fetch anything.
 
-**When to enable.**
-
-- Production / autoscaled deployments — yes, almost always. Combined
-  with a sticky-session ingress, warming smooths the user-facing
-  latency curve.
-- Dev / single-user — almost never. The dev workflow doesn't justify a
-  background CAVE round-trip every hour, and the cold-fetch latency
-  is a development feedback signal you usually want to see.
-
-**Field reference.**
-
-| Field | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `enabled` | `bool` | `false` | Master switch. The other fields are read regardless but no jobs are registered while this is `false`. |
-| `cell_type_tables` | `[string]` | `[]` | Decoration tables to warm. Anything here gets a fresh fetch on every interval. |
-| `warm_soma_table` | `bool` | `false` | Also warm the datastack's default soma table (resolved from `client.info.get_datastack_info()['soma_table']`). |
-| `interval_seconds` | `float` | `3600.0` | Refresh cadence. One hour is reasonable; shorter gets diminishing returns since CAVE materializations don't update that fast. |
-| `startup_delay_seconds` | `float` | `0.0` | Defer the first run after pod boot. Critical for HPA-scaled deployments — without it, a scale-up burst means N new pods all hit CAVE simultaneously the moment they come up. Set to a few minutes (jittered up to +60s automatically). |
-
-**Auth.** The warmer reads CAVE credentials from
-`~/.cloudvolume/secrets/cave-secret.json`. In production this is a
-mounted service-account credential; locally CAVEclient finds your own
-file at the same path. The warmer runs without a request context, so
-the per-request `flask.g.auth_token` isn't available.
-
-**Live-mode datastacks aren't warmed.** Live queries don't have a
-stable cache key (they're keyed on the request timestamp), so warming
-them would just burn CAVE round-trips that nothing reads. The warmer
-silently skips datastacks where the resolved-latest is "live."
-
-**Warming examples.**
-
-```yaml
-# Production cortex datastack with three decoration tables and the
-# default soma table. Three-minute startup delay for HPA safety.
-decoration_warmup:
-  enabled: true
-  cell_type_tables:
-    - aibs_metamodel_celltypes_v661
-    - cell_type_multifeature_combo
-    - allen_v1_column_types_v2
-  warm_soma_table: true
-  interval_seconds: 3600
-  startup_delay_seconds: 180
-
-# Empty cell_type_tables but warm_soma_table on — warms only the
-# default soma table on the configured cadence.
-decoration_warmup:
-  enabled: true
-  warm_soma_table: true
-  interval_seconds: 7200
-
-# Configured-but-disabled. Useful as documentation of intent: "this
-# is what we'd warm if we turned warming on." Flip enabled: true to
-# activate.
-decoration_warmup:
-  enabled: false
-  cell_type_tables:
-    - aibs_metamodel_celltypes_v661
-```
+Consequences for deployment: every CAVE query runs under the requesting
+user's token, so **the only credential a deployment needs is a GCS
+service account** for the L2 cache. Nothing in the service reads
+`cave-secret.json`.
 
 ---
 
@@ -905,17 +898,8 @@ root_id_lookup_alt_tables:
 # No `synapse:` block — inherits everything from the aligned-volume
 # YAML at config/aligned_volumes/minnie65_phase3.yaml.
 
-# Production warming: refresh three decoration tables and the soma
-# table once an hour, with a three-minute startup delay so HPA-driven
-# scale-up doesn't hammer CAVE.
-decoration_warmup:
-  enabled: true
-  cell_type_tables:
-    - aibs_metamodel_celltypes_v661
-    - cell_type_multifeature_combo
-  warm_soma_table: true
-  interval_seconds: 3600
-  startup_delay_seconds: 180
+# No warming block: there is no background warmer. Decoration caches
+# fill from user traffic and persist cross-pod via the GCS L2 cache.
 
 # One example to anchor first-time users; one recipe for ongoing use.
 examples:
@@ -954,8 +938,8 @@ recipes:
 - **The hot-reload cache works for every field, not just tours.** The
   loader is keyed on YAML mtime, so editing `<datastack>.yaml` in dev
   invalidates the cache on the next request. No server restart needed.
-  This applies to all top-level keys: live_mode flips, warmer
-  reconfiguration, tour edits, the lot.
+  This applies to every top-level key: live_mode flips, cell-id lookup
+  retargeting, cache-alias changes, the lot.
 - **Tour ids must be unique within a datastack.** Examples and recipes
   share the namespace because they render side-by-side on the landing
   page. A duplicate raises `ValueError` at YAML-load time, which surfaces
@@ -968,12 +952,6 @@ recipes:
   when the SPA actually issues the query. Test against a real
   datastack before shipping, and watch the request log for 422s on
   the `/connectivity` endpoint.
-- **Warmer changes need a process restart.** The hot-reload mtime
-  detection invalidates the *config cache*, but the warmer has
-  already been registered against the scheduler when the app booted.
-  Re-registering on the fly is not implemented; if you flip
-  `decoration_warmup.enabled` or change the interval, restart the
-  process.
 - **Stale-root handling is automatic.** If an Example's `root` is no
   longer current at its `mat_version`, the existing stale-root
   translation flow (`chunkedgraph.suggest_latest_roots` →

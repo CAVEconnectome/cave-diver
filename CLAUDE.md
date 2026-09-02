@@ -14,9 +14,14 @@ The Python package directory `cave_data_viewer/`, the `CDV_*` env var prefix, an
 ## Running
 
 ```bash
-# Backend (uv-managed; auto-discovers CDV_DATASTACK_CONFIG_DIR for datastack YAMLs).
-# AirPlay squats on port 5000 — use 5001 locally.
-CDV_DEV_AUTH_BYPASS=1 CDV_PORT=5001 uv run python run_api.py
+# Backend. AirPlay squats on port 5000 — use 5001 locally.
+# A source checkout ships NO `config/` directory: point the loaders at one
+# of the example bundles or the datastack picker is empty (and startup will
+# fail once `require_datastack_config` is wired into create_app).
+CDV_DEV_AUTH_BYPASS=1 CDV_PORT=5001 \
+CDV_DATASTACK_CONFIG_DIR=config_minnie/datastacks \
+CDV_ALIGNED_VOLUME_CONFIG_DIR=config_minnie/aligned_volumes \
+uv run python run_api.py
 
 # Frontend
 cd frontend
@@ -24,6 +29,10 @@ npm install
 npm run dev      # vite dev server
 npm run build    # tsc -b && vite build
 ```
+
+Both `CDV_*_CONFIG_DIR` vars name the directory that **holds the YAML
+files** (`config_minnie/datastacks`), not the bundle root. `config_v1dd/`
+is the other checked-in example bundle.
 
 **Path prefix.** The app is served as a "local" CAVE service under a fixed
 `/cave-diver` prefix (it deploys at `<local-server-host>/cave-diver`,
@@ -35,7 +44,7 @@ the dev API at `http://localhost:5001/cave-diver/`, and health is
 `curl localhost:5001/cave-diver/api/v1/healthz`. The Vite dev proxy forwards
 `/cave-diver/api/*` to Flask.
 
-`CDV_DEV_AUTH_BYPASS=1` skips middle-auth-client so a local dev environment doesn't need a CAVE token in cookies; production must run without it. Datastack and aligned-volume YAMLs live in the top-level `config/` directory (`config/datastacks/`, `config/aligned_volumes/`) — bundled into the wheel via hatchling `force-include`, with `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR` for deployment overrides.
+`CDV_DEV_AUTH_BYPASS=1` skips middle-auth-client so a local dev environment doesn't need a CAVE token in cookies; production must run without it. Nothing is bundled into the wheel — there is no `_bundled_config/` and no hatchling `force-include`. Config is read from `<repo>/config/` when that directory exists and contains `datastacks/` (source installs; the Docker image's `/app/config` bind-mount target), and from `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR` otherwise. The repo ships `config_minnie/` and `config_v1dd/` as example bundles that the runtime does **not** read unless pointed at them.
 
 ## Testing
 
@@ -62,10 +71,33 @@ Project-level rules that aren't obvious from the code. Following them
 keeps future changes coherent.
 
 **Persistence.** URLs and saved recipes are the only mechanisms that
-carry cross-session continuity. **Never** add a localStorage auto-restore
-of view state — sessionStorage for within-tab cross-route handoffs is the
-only allowed extra. (`cdv:hidden_cols` / `cdv:shown_cols` are pre-existing
-exceptions for column-visibility preferences; don't add more.)
+carry cross-session continuity *of view state*. The rule is about what
+gets restored, not about which storage API is used:
+
+- **Allowed in localStorage — UI-chrome preferences.** Collapsed/expanded
+  state, panel widths, copy mode, column visibility. These describe the
+  shape of the chrome, not which data is on screen. Current keys:
+  `cdv:hidden_cols` / `cdv:shown_cols` (column visibility),
+  `cdv:v1:sidebar_collapsed`, `cdv:v1:rail_collapsed`,
+  `cdv:v1:explore_rail_width`, `cdv:v1:identity_details_open`,
+  `cdv:v1:tablerows_collapsed_buckets`, `cdv:copy_ids_mode`,
+  `cdv:recipes_section_open:<ds>:<kind>`.
+- **Allowed in localStorage — explicitly-saved user artefacts.** Things
+  the user deliberately created and named: personal recipes
+  (`cdv:v1:recipes`, write-through to GCS when the server store is on)
+  and named selections (`cdv:selections:<ds>:<ft>`).
+- **Never auto-restored.** View state — which datastack, root,
+  mat_version, filters, decorations, Selection bag — must come from the
+  URL or from a recipe the user applied. `cdv:last_ds` is the single
+  deliberate exception, and only as a *fallback*: it is consulted when
+  the URL carries no valid `?ds=`, never to override one.
+- **sessionStorage is for within-tab handoffs** (`cdv:v1:view:*`,
+  `cdv:v1:session_recipe:*`, `cdv:v1:pending_apply_extras:*`). Per-tab
+  semantics are the point: a new tab starts clean.
+
+Adding a key means deciding which bucket it falls in, and it must be one
+of the first three. If it restores view state on a cold load, it doesn't
+ship.
 
 **No wire-compat shims.** There are no deployed older-schema clients —
 remove vestigial fields, aliases, and "kept for older versions" comments
@@ -165,7 +197,7 @@ Services in `api/services/` are the orchestration layer: `neuron.py` builds the 
 
 ### Per-datastack YAML config
 
-`config/datastacks/<datastack>.yaml` overrides synapse columns, aggregation rules, position-column prefix, cell-id lookup tables/views, and the cache-namespace alias. Loaded via `services/datastack_config.py`, which checks the repo-root `config/` (source installs), the in-wheel `_bundled_config/` (wheel installs), then `CDV_DATASTACK_CONFIG_DIR` (last-wins override). Adding a new dataset means dropping a YAML in `config/datastacks/`.
+`<config-root>/datastacks/<datastack>.yaml` overrides synapse columns, aggregation rules, position-column prefix, cell-id lookup tables/views, and the cache-namespace alias. Loaded via `services/datastack_config.py`, which searches the repo-root `config/datastacks/` (only when that `config/` exists *and* has a `datastacks/` subdir — in a wheel install the same relative path lands in `site-packages/`) and then `CDV_DATASTACK_CONFIG_DIR`. **Both are read and deep-merged**, later wins per key, nested mappings merge, lists replace — an override states only what it changes. `CDV_ALIGNED_VOLUME_CONFIG_DIR` works identically for `aligned_volumes/`. Both env vars name the leaf YAML directory, not the bundle root. `startup_config_report()` / `require_datastack_config(allow_empty)` report and enforce what discovery found (`CDV_ALLOW_EMPTY_CONFIG`, default false). Adding a new dataset means dropping a YAML in the datastacks directory.
 
 ### Caching strategy (`api/caches.py` + `services/swr.py`)
 
@@ -173,7 +205,7 @@ Services in `api/services/` are the orchestration layer: `neuron.py` builds the 
 - Two ticket-readiness invariants worth remembering: (1) **freshness ≠ readiness** — readiness is a timestamp comparison against *what this request served* (`fetched_at > served_fetched_at`), never `freshness == "fresh"` and never a mint-time watermark; a refresh that lands before the ticket is minted (including one an earlier request started, which `RevalidationExecutor.submit` dedups against) must still count as ready. (2) revalidation closures must default-arg-capture all variables they reference, otherwise the cache reassign in the outer scope poisons every in-flight closure (this is the late-binding bug from phase c).
 - Poll statuses are `ready` / `in_flight` / `expired` (ticket exists, its refresh never landed inside the deadline) / `unknown` (no such ticket on this pod). Poll reads **L1 only** — it must never turn into a synchronous GCS read — and tickets store a per-root digest of what was served, not the served rows. The SPA polls on a capped backoff and, on any non-`ready` terminal state, marks the bundle `decoration_status: "stale"` *without* invalidating; invalidating there is an amplification loop.
 - There is **no background warmer** and no service-side CAVE credential. Every CAVE query runs under the requesting user's token; caches fill from real traffic. `cdv-warm-cache` only marks a mat version long-lived in GCS.
-- **Optional GCS L2 cache** (`services/object_store.py` + `services/swr.py:LayeredSwrCache`). When `CDV_GCS_CACHE_BUCKET` is set, the two decoration mat caches (`num_soma_mat`, `table_decorations_mat`) and the synapse-df `query_cache` persist to GCS. Cold pods promote L2 entries to L1 with the **original `fetched_at` preserved** (via `SwrCache.set_with_timestamp`) so freshness still reflects the CAVE query time, not the GCS read time. Synapse L2 uses a separate `dcv_l2_writer` `ThreadPoolExecutor` (not `RevalidationExecutor`) — synapse writes need no app context or per-key dedup. With L2 in place, sticky-session ingress is a soft optimization (synapse/spatial caches still benefit) rather than load-bearing for decorations: a pod loss mid-render now costs ~30ms × 2 GCS reads instead of multi-second CAVE refetches. Bucket lifecycle rule of ~7 days handles housekeeping; per-entry TTL is enforced in-app via `fetched_at`.
+- **Optional GCS L2 cache** (`services/object_store.py` + `services/swr.py:LayeredSwrCache`). When `CDV_GCS_CACHE_BUCKET` is set, the two decoration mat caches (`num_soma_mat`, `table_decorations_mat`) and the synapse-df `query_cache` persist to GCS. Cold pods promote L2 entries to L1 with the **original `fetched_at` preserved** (via `SwrCache.set_with_timestamp`) so freshness still reflects the CAVE query time, not the GCS read time. Synapse L2 uses a separate `dcv_l2_writer` `ThreadPoolExecutor` (not `RevalidationExecutor`) — synapse writes need no app context or per-key dedup. **Sticky-session ingress stays load-bearing** for the decoration poll tickets (per-process: a ticket minted on pod A is invisible to pod B, which answers `unknown`), and is a performance win for the synapse/spatial caches; L2 covers cross-pod *data* sharing, so a pod loss mid-render costs ~30ms × 2 GCS reads instead of multi-second CAVE refetches. Bucket lifecycle rules are owned by the Helm chart, not by this repo, and match `<CDV_GCS_CACHE_PREFIX>default/` (2 days) and `<CDV_GCS_CACHE_PREFIX>longlived/` (730 days). In-app TTL applies only to SWR kinds (via `fetched_at`); immutable kinds have no in-app expiry and rely on the lifecycle rule alone.
 
 ### CAVEclient interaction
 
