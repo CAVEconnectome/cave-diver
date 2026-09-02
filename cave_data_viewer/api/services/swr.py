@@ -105,7 +105,7 @@ class SwrCache(_BaseCacheStorage):
 
     L1-only — values are stored as live Python objects, no serialization
     overhead. The L2 layer (when present, via :class:`LayeredSwrCache`)
-    does its own pickle round-trip in :class:`GcsObjectStore`.
+    does its own pickle round-trip in :class:`CacheObjectStore`.
 
     For data whose key pins enough invariants that any hit is
     bit-identical to a fresh fetch, use :class:`ImmutableCache` instead.
@@ -271,8 +271,8 @@ class _BaseLayeredCache:
     - The :meth:`_l2_entry_within_ttl` hook deciding whether an L2 hit
       with a given `fetched_at` is recent enough to promote.
 
-    L2 shape: ``None`` (no L2), a bare ``GcsObjectStore``, or a
-    ``dict[str, GcsObjectStore]`` keyed by retention class with a
+    L2 shape: ``None`` (no L2), a bare ``CacheObjectStore``, or a
+    ``dict[str, CacheObjectStore]`` keyed by retention class with a
     ``retention_resolver(key)`` callable. The dict-with-resolver shape
     is the production path for decoration mat caches under retention
     classes.
@@ -328,7 +328,7 @@ class _BaseLayeredCache:
         absent, the entry doesn't exist, or it's past the subclass's
         TTL gate.
 
-        Defense in depth: :meth:`GcsObjectStore.get` already swallows
+        Defense in depth: :meth:`CacheObjectStore.get` already swallows
         internally, but we wrap anyway so any future L2 implementation
         that *does* raise still degrades to a miss instead of
         propagating an error through every cache reader.

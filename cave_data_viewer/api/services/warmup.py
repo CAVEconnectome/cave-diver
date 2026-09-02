@@ -28,22 +28,41 @@ class PeriodicWarmer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def register(self, name: str, fn: Callable[[], None],
-                 interval_seconds: float, startup_delay_seconds: float = 0.0) -> None:
+    def register(
+        self,
+        name: str,
+        fn: Callable[[], None],
+        interval_seconds: float,
+        startup_delay_seconds: float = 0.0,
+    ) -> None:
         if interval_seconds <= 0:
             raise ValueError("interval_seconds must be positive")
         if startup_delay_seconds < 0:
             raise ValueError("startup_delay_seconds must be >= 0")
-        self._jobs.append((name, fn, float(interval_seconds), float(startup_delay_seconds)))
+        self._jobs.append(
+            (name, fn, float(interval_seconds), float(startup_delay_seconds))
+        )
 
     def start(self) -> None:
         if not self._jobs or self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="cdv-warmer")
+        self._thread = threading.Thread(
+            target=self._loop, daemon=True, name="cdv-warmer"
+        )
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, *, wait: bool = False, timeout: float | None = None) -> None:
+        """Request shutdown and optionally wait for the loop to exit.
+
+        The loop sleeps via ``Event.wait``, so setting the event wakes it
+        immediately.  ``wait=True`` is used by the Gunicorn worker-exit hook
+        to ensure a warmer job cannot submit more cache work while the owned
+        executors are being drained.
+        """
         self._stop.set()
+        thread = self._thread
+        if wait and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
 
     def _loop(self) -> None:
         # First fire = now + startup_delay + jitter. Random jitter (capped) absorbs
@@ -65,7 +84,10 @@ class PeriodicWarmer:
                             fn()
                         print(f"[warmup] done    {name}", flush=True)
                     except Exception as exc:
-                        print(f"[warmup] FAILED  {name}: {type(exc).__name__}: {exc}", flush=True)
+                        print(
+                            f"[warmup] FAILED  {name}: {type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
             # Wake every 30s to check; short enough that `stop()` shuts the warmer
             # down well before reasonable test timeouts.
             if self._stop.wait(timeout=30):

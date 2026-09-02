@@ -11,8 +11,13 @@ from .endpoints import api_bp
 from .json_provider import NumpyJSONProvider
 from .services.decoration import init_decoration_service
 from .services.longlived_registry import LonglivedRegistry
+from .services.object_store import (
+    build_info_store,
+    build_l2_stores,
+    build_userdata_store,
+)
 from .services.recipe_registry import RecipeRegistry
-from .services.object_store import build_info_store, build_l2_stores, build_userdata_store
+from .services.revalidation import RevalidationExecutor
 from .services.request_state import init_request_state
 from .services.timing import init_timing
 
@@ -30,6 +35,7 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     app.json = NumpyJSONProvider(app)
     configure_app(app, overrides=config_overrides)
     _wire_feature_tables_base_uri(app)
+    _init_deployment_config_caches(app)
     CORS(
         app,
         resources={f"{URL_PREFIX}/api/*": {"origins": app.config["CORS_ORIGINS"]}},
@@ -39,11 +45,14 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     # Order matters:
     #   1. Longlived registry must be ready before any cache that uses
     #      retention-class resolution.
-    #   2. The L2 writer + per-cell cache instances must be built before
+    #   2. The shared catalog revalidator must exist before registries that
+    #      schedule dataset/manifest refreshes.
+    #   3. The L2 writer + per-cell cache instances must be built before
     #      `init_decoration_service`, which now consumes the shared
     #      `dcv_l2_writer` for its own L2-write fan-out.
     _init_longlived_registry(app)
-    app.extensions["dcv_recipe_registry"] = RecipeRegistry.from_env()
+    _init_catalog_revalidator(app)
+    app.extensions["dcv_recipe_registry"] = RecipeRegistry.from_app(app)
     _init_userdata_store(app)
     _init_l2_immutable_caches(app)
     init_decoration_service(app)
@@ -52,6 +61,35 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     app.register_blueprint(api_bp, url_prefix=f"{URL_PREFIX}/api/v1")
     _register_spa(app)
     return app
+
+
+def _init_deployment_config_caches(app: Flask) -> None:
+    """Create app-isolated caches for mtime-watched deployment YAML.
+
+    The loaders still validate file signatures on every access so edits are
+    visible without a restart. ``ImmutableCache`` supplies only the bounded,
+    locked LRU storage; the signature remains the freshness authority.
+    """
+    from .services.swr import ImmutableCache
+
+    app.extensions["dcv_datastack_config_cache"] = ImmutableCache(maxsize=64)
+    app.extensions["dcv_aligned_volume_config_cache"] = ImmutableCache(maxsize=64)
+
+
+def _init_catalog_revalidator(app: Flask) -> None:
+    """Own the deduplicating worker pool shared by mutable catalogs.
+
+    Feature-table manifests and dataset recipe overlays are both small,
+    operator-controlled GCS/file catalogs with identical SWR refresh needs.
+    Keeping one executor on ``app.extensions`` makes ownership explicit and
+    prevents either registry from creating per-request threads or a private
+    pool that other catalogs cannot reuse.
+    """
+    app.extensions["dcv_catalog_revalidator"] = RevalidationExecutor(
+        app,
+        max_workers=app.config["CATALOG_REVALIDATION_WORKERS"],
+        thread_name_prefix="cdv-catalog-reval",
+    )
 
 
 def _init_longlived_registry(app: Flask) -> None:
@@ -63,7 +101,8 @@ def _init_longlived_registry(app: Flask) -> None:
     info_store = build_info_store(app)
     ttl = float(app.config.get("LONGLIVED_VERSIONS_TTL_SECONDS", 300))
     app.extensions["dcv_longlived_registry"] = LonglivedRegistry(
-        info_store=info_store, ttl_seconds=ttl,
+        info_store=info_store,
+        ttl_seconds=ttl,
     )
 
 
@@ -118,6 +157,10 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     )
 
     l2 = build_l2_stores(app)
+    # One graph per app. DecorationService consumes these exact adapters
+    # instead of rebuilding an equivalent graph (and therefore another set
+    # of lazy GCS clients) during its own initialization.
+    app.extensions["dcv_l2_stores"] = l2
     if l2:
         app.extensions["dcv_l2_writer"] = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="cdv-l2-write"
@@ -212,9 +255,9 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     # round-trip per datastack — sub-200ms — to refill.
     #
     # Materialization-version-dependent metadata (the `versions` list,
-    # per-mat-version table list) lives on the short-TTL `table_meta_cache`
-    # in `caches.py` instead — those genuinely shift on the order of hours
-    # as new materializations roll over.
+    # per-mat-version table list) lives on the short-TTL
+    # `dcv_table_meta_cache` app extension below — those genuinely shift on
+    # the order of hours as new materializations roll over.
     soft_info = app.config["CACHE_INFO_TTL_SECONDS"]
     app.extensions["dcv_datastack_info_cache"] = SwrCache(
         soft_ttl=soft_info,
@@ -236,6 +279,17 @@ def _init_l2_immutable_caches(app: Flask) -> None:
         soft_ttl=soft_manifest,
         hard_ttl=hard_manifest,
         maxsize=64,
+    )
+
+    # Short-lived CAVE table/version/view metadata. App-owned rather than a
+    # module singleton so separate Flask apps cannot share entries or inherit
+    # whichever TTL the first app happened to configure. Equal soft/hard TTLs
+    # preserve the old strict-expiry behavior (no stale serving/revalidation).
+    table_meta_ttl = app.config["CACHE_TABLE_META_TTL_SECONDS"]
+    app.extensions["dcv_table_meta_cache"] = SwrCache(
+        soft_ttl=table_meta_ttl,
+        hard_ttl=table_meta_ttl,
+        maxsize=512,
     )
 
     # Standardized feature-matrix cache. L1-only, immutable: a
@@ -290,6 +344,7 @@ def _wire_feature_tables_base_uri(app: Flask) -> None:
     base_uri = os.environ.get("CDV_FEATURE_TABLES_BASE_URI")
     if not base_uri:
         from .services.datastack_config import _REPO_ROOT_CONFIG
+
         base_uri = f"file://{_REPO_ROOT_CONFIG}/"
     if not base_uri.endswith("/"):
         base_uri += "/"

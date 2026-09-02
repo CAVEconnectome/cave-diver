@@ -25,7 +25,7 @@ tests/fixtures/cache/
 ```
 
 Each `sample.pkl` is a `pickle.dumps((value, fetched_at))` of a
-representative cache entry — the same bytes shape `GcsObjectStore`
+representative cache entry — the same bytes shape `CacheObjectStore`
 writes to L2 in production.
 
 **Old version directories are NEVER deleted.** They're committed

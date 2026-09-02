@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 import yaml
-from cachetools import LRUCache
 from pydantic import BaseModel, Field, field_validator
 
 from flask import current_app
@@ -34,7 +33,9 @@ def _warn_unknown_fields(model_class: type[BaseModel], data: Any, source: Path) 
         if key not in known:
             logger.warning(
                 "config %s: ignoring unknown field %r (known: %s)",
-                source, key, sorted(known),
+                source,
+                key,
+                sorted(known),
             )
             continue
         _walk_annotation(fields[key].annotation, value, source)
@@ -46,6 +47,7 @@ def _arm_matches_kind(arm: Any, kind: str) -> bool:
     discriminator picks the right arm and we don't log false "unknown
     field" warnings against the wrong one."""
     import typing
+
     if not (isinstance(arm, type) and issubclass(arm, BaseModel)):
         return False
     kind_field = arm.model_fields.get("kind")
@@ -155,6 +157,7 @@ class SpatialConfig(BaseModel):
     thalamus provider would define its own keys (e.g. `nucleus_center_nm`).
     Each provider validates its own params at construction.
     """
+
     provider: str | None = None
     provider_module: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
@@ -194,8 +197,11 @@ class SynapseConfig(BaseModel):
     Common pattern: `{mean_size: {column: size, agg: mean}}` to add a
     mean-synapse-size column.
     """
+
     position_prefix: str = "ctr_pt"
-    columns: list[str] | None = Field(default_factory=lambda: list(DEFAULT_SYNAPSE_COLUMNS))
+    columns: list[str] | None = Field(
+        default_factory=lambda: list(DEFAULT_SYNAPSE_COLUMNS)
+    )
     aggregation_rules: dict[str, AggregationRule] = Field(default_factory=dict)
 
     def merged_columns(self) -> list[str] | None:
@@ -215,7 +221,9 @@ class SynapseConfig(BaseModel):
         """Plain-dict view of the aggregation rules for `NeuronQuery`, which
         accepts `{name: {column, agg}}` rather than the validated AggregationRule
         instances."""
-        return {name: rule.model_dump() for name, rule in self.aggregation_rules.items()}
+        return {
+            name: rule.model_dump() for name, rule in self.aggregation_rules.items()
+        }
 
 
 class AlignedVolumeConfig(BaseModel):
@@ -230,6 +238,7 @@ class AlignedVolumeConfig(BaseModel):
     color palettes, default Neuroglancer image layers, etc.) can land here
     without touching every datastack YAML.
     """
+
     spatial: SpatialConfig = Field(default_factory=SpatialConfig)
     synapse: SynapseConfig = Field(default_factory=SynapseConfig)
 
@@ -243,6 +252,7 @@ class SynapseWarmupSource(BaseModel):
     *which* version to warm. The version is supplied at script
     invocation time.
     """
+
     table: str
     root_id_column: str = "pt_root_id"
     filters: dict = Field(default_factory=dict)
@@ -255,6 +265,7 @@ class SynapseWarmup(BaseModel):
     `max_cells` is the default cap if `--max-cells` isn't passed on the
     CLI. `parallel_workers` is the default for `--workers`.
     """
+
     source: SynapseWarmupSource | None = None
     max_cells: int = 2000
     parallel_workers: int = 8
@@ -275,6 +286,7 @@ class DecorationWarmup(BaseModel):
     `enabled` must be true to register any jobs from this config; off by default
     so the dev server doesn't warm anything unless explicitly opted in.
     """
+
     enabled: bool = False
     # `tables` is the canonical list of annotation tables the warmer
     # should fetch and cache. Cell-type tables, status tables, anything
@@ -391,6 +403,7 @@ class TourPlotBindings(BaseModel):
     No fields are required. An empty bindings object is a valid 'configure
     me' panel; users will see the panel mount with an empty editor.
     """
+
     x: str | None = None
     y: str | None = None
     hue: str | None = None
@@ -422,6 +435,7 @@ class TourPlot(BaseModel):
     filter. Maps to a panel id in the `?unfilter=` URL list at apply time.
     Defaults to false (panel respects the cell filter).
     """
+
     id: str | None = None
     summary_kind: str | None = None
     bindings: TourPlotBindings | None = None
@@ -437,6 +451,7 @@ class TourBase(BaseModel):
     almost nothing in common (no plots/hide/show/coll), so composition
     via ExplorerState keeps the on-disk YAML cleaner than dragging
     connectivity fields onto a class that doesn't use them."""
+
     id: str
     title: str
     description: str | None = None
@@ -465,6 +480,7 @@ class Example(TourBase):
     explorer landings aren't supported. If a future need arises, add an
     `ExplorerExample` and lift Example into a discriminated union the
     same way Recipe was."""
+
     mat_version: int
     root: str
 
@@ -477,6 +493,7 @@ class ConnectivityRecipe(TourBase):
 
     The `kind` literal is the discriminator for the Recipe union below —
     every connectivity recipe carries `kind: connectivity`."""
+
     kind: Literal["connectivity"] = "connectivity"
 
 
@@ -494,6 +511,7 @@ class ExplorerState(BaseModel):
     SPA's explorerAdapter flattens these into URL params at apply time
     (and pulls Selection out separately to push into the selection-bag
     store, since it's not URL-backed)."""
+
     # Identity: which feature table + which embedding view within it.
     ft: str | None = None
     emb: str | None = None
@@ -541,6 +559,7 @@ class ExplorerRecipe(BaseModel):
     Doesn't inherit from TourBase — explorer has its own field set with
     no plots/hide/show/coll. Common metadata fields (id/title/...) are
     mirrored explicitly to keep the model self-contained."""
+
     id: str
     title: str
     description: str | None = None
@@ -650,18 +669,24 @@ class DatastackConfig(BaseModel):
         )
 
 
-
-# Cache stores `(cfg, signature)` so we can invalidate when a watched YAML
-# changes mtime — without this, the dev workflow needs a server restart for
-# every YAML edit because Flask's debug reloader only watches .py files.
-_config_cache: LRUCache = LRUCache(maxsize=64)
+def _require_config_cache(extension_key: str):
+    """Return an app-owned config cache or fail on incomplete app wiring."""
+    cache = current_app.extensions.get(extension_key)
+    if cache is None:
+        raise RuntimeError(
+            f"{extension_key!r} not initialized; construct the application "
+            "with cave_data_viewer.api.create_app()"
+        )
+    return cache
 
 
 def _yaml_signature(paths: list[Path]) -> tuple:
     """Stable mtime signature across the (possibly two) YAML sources for a
     given datastack. Files that don't exist contribute -1 so creation is
     detected too."""
-    return tuple((str(p), p.stat().st_mtime) if p.is_file() else (str(p), -1.0) for p in paths)
+    return tuple(
+        (str(p), p.stat().st_mtime) if p.is_file() else (str(p), -1.0) for p in paths
+    )
 
 
 def _validate_tour_ids(cfg: DatastackConfig, datastack: str) -> None:
@@ -691,9 +716,12 @@ def load_datastack_config(datastack: str) -> DatastackConfig:
         paths.append(Path(extra_dir) / f"{datastack}.yaml")
 
     signature = _yaml_signature(paths)
-    cached = _config_cache.get(datastack)
-    if cached is not None and cached[1] == signature:
-        return cached[0]
+    cache = _require_config_cache("dcv_datastack_config_cache")
+    hit = cache.get(datastack)
+    if hit is not None:
+        (cached_cfg, cached_signature), _freshness = hit
+        if cached_signature == signature:
+            return cached_cfg
 
     cfg = DatastackConfig()
     for path in paths:
@@ -702,7 +730,7 @@ def load_datastack_config(datastack: str) -> DatastackConfig:
             _warn_unknown_fields(DatastackConfig, data, path)
             cfg = DatastackConfig.model_validate(data)
     _validate_tour_ids(cfg, datastack)
-    _config_cache[datastack] = (cfg, signature)
+    cache.set(datastack, (cfg, signature))
     return cfg
 
 
@@ -735,23 +763,18 @@ def list_configured_datastacks() -> list[str]:
 
 
 def clear_datastack_config_cache() -> None:
-    _config_cache.clear()
-    _aligned_volume_config_cache.clear()
-    # `dcv_datastack_info_cache` is an app extension keyed off the live
-    # Flask app; clear it when an app context is available. Outside a
-    # request context (e.g. unit tests calling this helper directly) it's
-    # a no-op — there's nothing to clear.
+    """Clear every config-derived cache on the current Flask app."""
     try:
-        cache = current_app.extensions.get("dcv_datastack_info_cache")
-        if cache is not None:
-            cache.clear()
+        for extension_key in (
+            "dcv_datastack_config_cache",
+            "dcv_aligned_volume_config_cache",
+            "dcv_datastack_info_cache",
+        ):
+            cache = current_app.extensions.get(extension_key)
+            if cache is not None:
+                cache.clear()
     except RuntimeError:
         pass
-
-
-# Same caching pattern as `_config_cache` — stash mtime for hot-reload in dev,
-# but key by aligned_volume name (e.g. "minnie65_phase3") rather than datastack.
-_aligned_volume_config_cache: LRUCache = LRUCache(maxsize=64)
 
 
 def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfig:
@@ -775,9 +798,12 @@ def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfi
         paths.append(Path(extra_dir) / f"{aligned_volume}.yaml")
 
     signature = _yaml_signature(paths)
-    cached = _aligned_volume_config_cache.get(aligned_volume)
-    if cached is not None and cached[1] == signature:
-        return cached[0]
+    cache = _require_config_cache("dcv_aligned_volume_config_cache")
+    hit = cache.get(aligned_volume)
+    if hit is not None:
+        (cached_cfg, cached_signature), _freshness = hit
+        if cached_signature == signature:
+            return cached_cfg
 
     cfg = AlignedVolumeConfig()
     for path in paths:
@@ -785,7 +811,7 @@ def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfi
             data: dict[str, Any] = yaml.safe_load(path.read_text()) or {}
             _warn_unknown_fields(AlignedVolumeConfig, data, path)
             cfg = AlignedVolumeConfig.model_validate(data)
-    _aligned_volume_config_cache[aligned_volume] = (cfg, signature)
+    cache.set(aligned_volume, (cfg, signature))
     return cfg
 
 
@@ -816,7 +842,9 @@ def cached_datastack_info(datastack: str, client, *, stages=None) -> dict | None
         if hit_layer is not None:
             value, _freshness, layer = hit_layer
             record_stage(
-                f"datastack_info_{layer}_hit", elapsed_ms, stages=stages,
+                f"datastack_info_{layer}_hit",
+                elapsed_ms,
+                stages=stages,
             )
             return value
     with timer("datastack_info_query", stages=stages):
@@ -929,6 +957,7 @@ def version_timestamp(client, mat_version: int | str | None):
     so repeated calls within a request are essentially free.
     """
     from .keys import is_live
+
     if mat_version is None or is_live(mat_version):
         return None
     try:

@@ -35,7 +35,7 @@ import time
 import pandas as pd
 
 from .manifest import FeatureTableSpec
-from .uri import fetch_bytes, local_path_for
+from ..uri import fetch_bytes, local_path_for
 
 logger = logging.getLogger(__name__)
 

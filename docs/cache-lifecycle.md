@@ -40,6 +40,7 @@ outside the automated path.
 | Storage hygiene (delete tombstones, bound bucket size) | **Deployment** | GCS bucket lifecycle rule |
 | Manual invalidation (drop a poisoned snapshot now) | **Operator** | `gsutil rm` against a specific object path |
 | Per-deployment isolation in a shared bucket | Deployment | `CDV_GCS_CACHE_PREFIX` |
+| Process shutdown | App + Gunicorn | The worker-exit hook stops the warmer and revalidation pools before draining the shared L2 writer; the pod termination grace exceeds Gunicorn's graceful timeout |
 
 The deliberate split: GCS is good at "store these bytes cheaply and let me
 sweep them on a schedule." App code is good at "decide whether this byte
@@ -83,10 +84,12 @@ Tuple key components are URL-encoded so a partner table named e.g.
 
 ## Bucket setup (one-time, per deployment)
 
-> **Production deploys:** the canonical IaC for the bucket lives in
-> the separate shared deployment repo. The commands here are the
-> *manual* path — useful for ad-hoc setup, validation, and as the
-> reference shape that the production module wraps.
+> **Production deploys:** the canonical IaC lives in
+> `terraform-google-cave/modules/local_infrastructure`. Set
+> `cave_diver_create_cache_bucket=true` to create a bucket with the two rules
+> below, or set `cave_diver_cache_bucket_name` with the create flag false to
+> use an existing bucket. Existing buckets keep externally managed lifecycle
+> rules. The commands here are the manual/reference path.
 >
 > **Local development:** use `scripts/setup_local_cache_bucket.sh`
 > (see *Local development* below). It runs the same `gcloud` calls
@@ -504,7 +507,7 @@ App behavior on deserialization failure:
 
 - **L1**: `SwrCache._safe_loads` evicts the entry, logs `swr_deserialize_failed`,
   treats as a cache miss.
-- **L2 (`GcsObjectStore.get`)**: catches the exception, logs
+- **L2 (`CacheObjectStore.get`)**: catches the exception, logs
   `gcs_get_failed`, returns None — also treated as a miss.
 
 The next CAVE fetch repopulates with the new shape and overwrites the
@@ -517,10 +520,17 @@ self-heal, see *Manual invalidation* below.
 
 ### GCS outage
 
-`GcsObjectStore.get` and `set` swallow all exceptions. Reads degrade to
+`CacheObjectStore.get` and `set` swallow all exceptions. Reads degrade to
 "L1 miss → CAVE refetch" (the path that exists today without L2). Writes
 just don't happen. **Service stays up; ops sees `gcs_get_failed` /
 `gcs_set_failed` warnings in logs.**
+
+JSON/YAML documents use the strict `DocumentObjectStore` policy over the same
+GCS byte transport. Personal-recipe list/save/delete calls return
+`503 recipe_storage_unavailable` during an outage instead of presenting an
+empty catalog or false success. Marker writes fail the warming command; the
+request-time long-lived registry deliberately catches read failures and routes
+to the default retention class until GCS recovers.
 
 ### Class / tutorial: many users hitting the same data
 
@@ -609,7 +619,8 @@ Watch these log signatures on the API:
 | --- | --- | --- |
 | `gcs_get_failed` (sustained) | L2 reads failing — auth, network, bucket missing | Check bucket name, ADC / Workload Identity, GCS service status |
 | `gcs_set_failed` (sustained) | L2 writes failing — same as above, plus possibly bucket permissions | Same |
-| `layered_l2_get_failed` | Any L2 implementation raised — `GcsObjectStore` swallows internally, so this only fires on a custom / test L2 | Check L2 wiring |
+| `gcs_blob_<operation>_failed` | Strict GCS transport operation failed; document callers receive the error while cache adapters convert it to a miss/no-op | Check bucket name, identity permissions, network, and GCS status |
+| `layered_l2_get_failed` | Any L2 implementation raised — `CacheObjectStore` swallows internally, so this only fires on a custom / test L2 | Check L2 wiring |
 | `swr_deserialize_failed` | L1 entry couldn't be unpickled — likely a deploy that changed value shape | Watch for resolution within an hour; if persistent, wipe affected prefix |
 | `synapse_l2_hit[<dir>]` (timer) | A synapse df came from L2 instead of CAVE | Normal; expected on cold pods |
 | `synapse_query[<dir>]` (timer) | Full CAVE round-trip for synapse df | Normal on first fetch; investigate if persistent under steady load |

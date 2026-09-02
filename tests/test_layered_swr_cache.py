@@ -1,6 +1,6 @@
 """Tests for `LayeredSwrCache` — the L1 (SwrCache) + optional L2 wrapper.
 
-Use a fake L2 store (an in-memory dict matching `GcsObjectStore`'s
+Use a fake L2 store (an in-memory dict matching `CacheObjectStore`'s
 `get`/`set` surface) so the tests stay pure-Python and don't require a
 GCS client / network.
 """
@@ -20,7 +20,7 @@ from cave_data_viewer.api.services.swr import (
 
 
 class FakeL2:
-    """In-memory stand-in for `GcsObjectStore`. Same `get` / `set` shape."""
+    """In-memory stand-in for `CacheObjectStore`. Same `get` / `set` shape."""
 
     def __init__(self) -> None:
         self.store: dict = {}
@@ -38,7 +38,7 @@ class FakeL2:
 
 class RaisingL2:
     """L2 stand-in whose `get` raises. Used to confirm the wrapper does
-    not propagate L2 errors. (`GcsObjectStore.get` swallows internally,
+    not propagate L2 errors. (`CacheObjectStore.get` swallows internally,
     but a hostile substitute proves the boundary regardless.)
     """
 
@@ -114,7 +114,7 @@ def test_l2_get_error_degrades_to_miss():
     through as if L2 weren't configured.
     """
     cache = LayeredSwrCache(soft_ttl=10, hard_ttl=100, l2=RaisingL2())
-    # No exception — just a clean miss. Note: GcsObjectStore catches
+    # No exception — just a clean miss. Note: CacheObjectStore catches
     # internally, but LayeredSwrCache must also not blow up if a custom
     # L2 leaks an error.
     try:

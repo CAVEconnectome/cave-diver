@@ -156,7 +156,14 @@ def cell_id_universe_cache_key(
     ``_KINDS``/``_CACHE_VERSIONS`` GCS-path version can't catch alone
     (e.g. a CellUniverse field rename).
     """
-    return (cache_datastack(ds), int(mat_version), view, kind, cell_id_column, schema_version)
+    return (
+        cache_datastack(ds),
+        int(mat_version),
+        view,
+        kind,
+        cell_id_column,
+        schema_version,
+    )
 
 
 # ============================================================================
@@ -238,8 +245,12 @@ def embedding_pca_cache_key(ds: str, ft_id: str, feature_digest: str) -> tuple:
 
 
 # ============================================================================
-# Datastack info + embedding manifest caches (L1-only SWR; no alias)
+# Datastack metadata + embedding manifest caches (L1-only SWR; no alias)
 # ============================================================================
+
+
+def get_table_meta_cache() -> SwrCache:
+    return _require("dcv_table_meta_cache")
 
 
 def get_datastack_info_cache() -> SwrCache:

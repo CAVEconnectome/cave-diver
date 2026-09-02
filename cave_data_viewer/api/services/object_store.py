@@ -1,21 +1,9 @@
-"""GCS-backed bytes store for the L2 cache layer.
+"""Policy adapters over the shared strict GCS byte transport.
 
-Used by `LayeredSwrCache` for L2 reads/writes. Pickles the body to
-bytes — the L1 layer holds live Python objects, so the pickle round-
-trip is L2-only.
-
-Body format: a pickled `(value, fetched_at)` tuple. Storing the timestamp
-inside the body keeps the read path to one round-trip and matches the
-in-memory shape `SwrCache` uses for entries.
-
-Failures never propagate. `get` returns None; `set` swallows. A
-configured-but-unreachable bucket degrades to "L1-only" rather than 5xx-ing
-every request, and the WARNING logs surface the issue to ops without
-poisoning the user-facing path.
-
-The GCS client is lazy-constructed on first use to avoid auth at import
-time — local tests and CI builds without ADC don't need network or
-credentials when the bucket isn't configured.
+``CacheObjectStore`` is deliberately fail-open: reads become cache misses
+and writes become no-ops when GCS or pickle fails. ``DocumentObjectStore``
+is strict: durable JSON/YAML operations raise on storage failures so callers
+cannot accidentally report a successful write that never happened.
 """
 
 from __future__ import annotations
@@ -29,17 +17,24 @@ from urllib.parse import quote
 
 import yaml
 
-logger = logging.getLogger("cdv.cache.gcs")
+from .blob_store import BlobNotFoundError, BlobStoreError, GcsBlobStore
+
+cache_logger = logging.getLogger("cdv.cache.gcs")
+document_logger = logging.getLogger("cdv.documents.gcs")
 # Bump to INFO so the per-call breadcrumbs (`gcs_*_attempt` / `_ok` / `_miss`)
 # are visible in gunicorn logs. Critical for diagnosing SIGILL / SIGKILL
 # events where Python `except` can't catch the signal — the last logged
 # `_attempt` line names the call that died. Tune down to WARNING once
 # the L2 path is stable in production.
-logger.setLevel(logging.INFO)
+cache_logger.setLevel(logging.INFO)
 
 
-class GcsObjectStore:
-    """Single-bucket pickle-bytes store keyed by tuple OR string.
+class DocumentFormatError(BlobStoreError):
+    """A durable document cannot be encoded or decoded."""
+
+
+class CacheObjectStore:
+    """Fail-open pickle cache keyed by a tuple, list, or string.
 
     Decoration callers pass tuple keys like `(ds, mat_version, table)`;
     synapse callers pass the SHA1 hex string from `canonical_query_hash`.
@@ -47,33 +42,28 @@ class GcsObjectStore:
     e.g. `proofreading/status_v1` doesn't blow up the GCS path.
     """
 
-    def __init__(self, bucket_name: str, prefix: str = "cache/", project: str | None = None):
+    def __init__(
+        self,
+        bucket_name: str,
+        prefix: str = "cache/",
+        project: str | None = None,
+        *,
+        blobs: GcsBlobStore | None = None,
+    ) -> None:
         self._bucket_name = bucket_name
         self._prefix = prefix
         self._project = project
-        self._client = None  # lazy
-
-    def _lazy_client(self):
-        if self._client is None:
-            # Local import keeps `google.cloud.storage` off the import-time
-            # graph for unconfigured deployments and tests.
-            logger.info("gcs_client_init bucket=%s prefix=%s — importing google.cloud.storage", self._bucket_name, self._prefix)
-            from google.cloud import storage
-            logger.info("gcs_client_init bucket=%s — instantiating Client (project=%s)", self._bucket_name, self._project)
-            # `project=None` falls back to ADC's embedded project; explicit
-            # project (from `CDV_GCS_CACHE_PROJECT`) wins. Required when
-            # ADC is end-user creds (no project) — service accounts always
-            # carry one and don't need this override.
-            self._client = storage.Client(project=self._project)
-            logger.info("gcs_client_init bucket=%s — Client ready (project=%s)", self._bucket_name, self._client.project)
-        return self._client
+        self._blobs = blobs or GcsBlobStore(bucket_name, prefix, project)
 
     def _object_name(self, key: Any) -> str:
+        return self._blobs.object_name(self._relative_name(key))
+
+    def _relative_name(self, key: Any) -> str:
         if isinstance(key, (tuple, list)):
             parts = [quote(str(p), safe="") for p in key]
         else:
             parts = [quote(str(key), safe="")]
-        return self._prefix + "/".join(parts) + ".pkl"
+        return "/".join(parts) + ".pkl"
 
     def get(self, key: Any) -> tuple[Any, float] | None:
         """Return `(value, fetched_at)` or None. Never raises.
@@ -88,23 +78,38 @@ class GcsObjectStore:
         call attempted — Python `except` can't catch process signals.
         """
         obj_name = self._object_name(key)
-        logger.info("gcs_get_attempt bucket=%s obj=%s", self._bucket_name, obj_name)
+        cache_logger.info(
+            "gcs_get_attempt bucket=%s obj=%s", self._bucket_name, obj_name
+        )
         try:
-            blob = self._lazy_client().bucket(self._bucket_name).blob(obj_name)
-            data = blob.download_as_bytes()
+            data = self._blobs.get_bytes(self._relative_name(key))
+        except BlobNotFoundError:
+            cache_logger.info("gcs_get_miss obj=%s", obj_name)
+            return None
         except Exception as exc:
-            exc_name = type(exc).__name__
-            if "NotFound" not in exc_name and "404" not in str(exc):
-                logger.warning("gcs_get_failed obj=%s: %s: %s", obj_name, exc_name, exc)
-            else:
-                logger.info("gcs_get_miss obj=%s", obj_name)
+            cache_logger.warning(
+                "gcs_get_failed obj=%s: %s: %s",
+                obj_name,
+                type(exc).__name__,
+                exc,
+            )
             return None
         try:
             value, fetched_at = pickle.loads(data)
         except Exception as exc:
-            logger.warning("gcs_get_unpickle_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
+            cache_logger.warning(
+                "gcs_get_unpickle_failed obj=%s: %s: %s",
+                obj_name,
+                type(exc).__name__,
+                exc,
+            )
             return None
-        logger.info("gcs_get_ok obj=%s bytes=%d age_s=%.1f", obj_name, len(data), time.time() - fetched_at)
+        cache_logger.info(
+            "gcs_get_ok obj=%s bytes=%d age_s=%.1f",
+            obj_name,
+            len(data),
+            time.time() - fetched_at,
+        )
         return value, fetched_at
 
     def set(self, key: Any, value: Any, fetched_at: float) -> None:
@@ -113,162 +118,128 @@ class GcsObjectStore:
         try:
             data = pickle.dumps((value, fetched_at), protocol=5)
         except Exception as exc:
-            logger.warning("gcs_set_pickle_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
+            cache_logger.warning(
+                "gcs_set_pickle_failed obj=%s: %s: %s",
+                obj_name,
+                type(exc).__name__,
+                exc,
+            )
             return
-        logger.info("gcs_set_attempt bucket=%s obj=%s bytes=%d", self._bucket_name, obj_name, len(data))
+        cache_logger.info(
+            "gcs_set_attempt bucket=%s obj=%s bytes=%d",
+            self._bucket_name,
+            obj_name,
+            len(data),
+        )
         try:
-            blob = self._lazy_client().bucket(self._bucket_name).blob(obj_name)
-            blob.upload_from_string(data, content_type="application/octet-stream")
+            self._blobs.put_bytes(
+                self._relative_name(key),
+                data,
+                content_type="application/octet-stream",
+            )
         except Exception as exc:
-            logger.warning("gcs_set_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
+            cache_logger.warning(
+                "gcs_set_failed obj=%s: %s: %s",
+                obj_name,
+                type(exc).__name__,
+                exc,
+            )
             return
-        logger.info("gcs_set_ok obj=%s bytes=%d", obj_name, len(data))
+        cache_logger.info("gcs_set_ok obj=%s bytes=%d", obj_name, len(data))
 
-    # ----- JSON helpers ------------------------------------------------------
-    # Used for marker files (e.g. the longlived-versions registry) which
-    # benefit from being inspectable with `gsutil cat | jq` rather than
-    # opaque pickled bytes. Same swallow-errors discipline as the pickle
-    # path: get returns None on any failure, set logs and returns. The
-    # object name uses a literal filename (NOT key-tuple URL-encoding)
-    # because callers pass full filenames like
-    # `minnie65_public-longlived-versions.json`.
 
-    def _json_object_name(self, filename: str) -> str:
-        return self._prefix + filename
+class DocumentObjectStore:
+    """Strict JSON/YAML document storage over GCS.
+
+    Missing reads return ``None`` and deleting an already-missing object is
+    idempotent. Every other transport or decoding failure raises.
+    """
+
+    def __init__(
+        self,
+        bucket_name: str,
+        prefix: str = "",
+        project: str | None = None,
+        *,
+        blobs: GcsBlobStore | None = None,
+    ) -> None:
+        self._bucket_name = bucket_name
+        self._prefix = prefix
+        self._project = project
+        self._blobs = blobs or GcsBlobStore(bucket_name, prefix, project)
+
+    def _object_name(self, filename: str) -> str:
+        return self._blobs.object_name(filename)
 
     def get_json(self, filename: str) -> dict | list | None:
-        """Read a JSON object. Returns parsed value or None on missing/error.
-        404/NotFound is silent (routine cold path); other errors warn."""
-        obj_name = self._json_object_name(filename)
-        logger.info("gcs_get_json_attempt bucket=%s obj=%s", self._bucket_name, obj_name)
+        """Read JSON; return ``None`` only when the object is missing."""
         try:
-            blob = self._lazy_client().bucket(self._bucket_name).blob(obj_name)
-            data = blob.download_as_bytes()
-        except Exception as exc:
-            exc_name = type(exc).__name__
-            if "NotFound" not in exc_name and "404" not in str(exc):
-                logger.warning("gcs_get_json_failed obj=%s: %s: %s", obj_name, exc_name, exc)
-            else:
-                logger.info("gcs_get_json_miss obj=%s", obj_name)
+            data = self._blobs.get_bytes(filename)
+        except BlobNotFoundError:
             return None
         try:
             return json.loads(data.decode("utf-8"))
         except Exception as exc:
-            logger.warning("gcs_get_json_parse_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
-            return None
+            raise DocumentFormatError(
+                f"Unable to decode JSON at {self._object_name(filename)}"
+            ) from exc
 
     def set_json(self, filename: str, value: dict | list) -> None:
-        """Write `value` as JSON. Swallows all errors."""
-        obj_name = self._json_object_name(filename)
+        """Write JSON, raising when serialization or storage fails."""
         try:
             data = json.dumps(value, indent=2, sort_keys=True).encode("utf-8")
         except Exception as exc:
-            logger.warning("gcs_set_json_serialize_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
-            return
-        logger.info("gcs_set_json_attempt bucket=%s obj=%s bytes=%d", self._bucket_name, obj_name, len(data))
-        try:
-            blob = self._lazy_client().bucket(self._bucket_name).blob(obj_name)
-            blob.upload_from_string(data, content_type="application/json")
-        except Exception as exc:
-            logger.warning("gcs_set_json_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
-            return
-        logger.info("gcs_set_json_ok obj=%s bytes=%d", obj_name, len(data))
-
-    # ----- YAML helpers ------------------------------------------------------
-    # Mirror of the JSON helpers for YAML-shaped data (user recipes — see
-    # services/recipes.py). YAML is the on-disk + on-wire representation for
-    # personal recipes so the schema matches operator config in
-    # `config/datastacks/<ds>.yaml` exactly. `safe_load` is the only line that
-    # matters for security; `sort_keys=False` preserves the field order the
-    # caller writes (recipes lead with version/id/title for human inspection).
-    # `_json_object_name` is reused as-is — it just prepends the prefix and is
-    # format-agnostic despite the historical name.
+            raise DocumentFormatError(
+                f"Unable to encode JSON at {self._object_name(filename)}"
+            ) from exc
+        self._blobs.put_bytes(filename, data, content_type="application/json")
 
     def get_yaml(self, filename: str) -> dict | list | None:
-        """Read a YAML object. Returns parsed value or None on missing/error.
-        404/NotFound is silent (routine cold path); other errors warn."""
-        obj_name = self._json_object_name(filename)
-        logger.info("gcs_get_yaml_attempt bucket=%s obj=%s", self._bucket_name, obj_name)
+        """Read YAML; return ``None`` only when the object is missing."""
         try:
-            blob = self._lazy_client().bucket(self._bucket_name).blob(obj_name)
-            data = blob.download_as_bytes()
-        except Exception as exc:
-            exc_name = type(exc).__name__
-            if "NotFound" not in exc_name and "404" not in str(exc):
-                logger.warning("gcs_get_yaml_failed obj=%s: %s: %s", obj_name, exc_name, exc)
-            else:
-                logger.info("gcs_get_yaml_miss obj=%s", obj_name)
+            data = self._blobs.get_bytes(filename)
+        except BlobNotFoundError:
             return None
         try:
             return yaml.safe_load(data.decode("utf-8"))
         except Exception as exc:
-            logger.warning("gcs_get_yaml_parse_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
-            return None
+            raise DocumentFormatError(
+                f"Unable to decode YAML at {self._object_name(filename)}"
+            ) from exc
 
     def set_yaml(self, filename: str, value: dict | list) -> None:
-        """Write `value` as YAML. Swallows all errors."""
-        obj_name = self._json_object_name(filename)
+        """Write YAML, raising when serialization or storage fails."""
         try:
             data = yaml.safe_dump(
                 value, sort_keys=False, default_flow_style=False
             ).encode("utf-8")
         except Exception as exc:
-            logger.warning("gcs_set_yaml_serialize_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
-            return
-        logger.info("gcs_set_yaml_attempt bucket=%s obj=%s bytes=%d", self._bucket_name, obj_name, len(data))
-        try:
-            blob = self._lazy_client().bucket(self._bucket_name).blob(obj_name)
-            blob.upload_from_string(data, content_type="application/yaml")
-        except Exception as exc:
-            logger.warning("gcs_set_yaml_failed obj=%s: %s: %s", obj_name, type(exc).__name__, exc)
-            return
-        logger.info("gcs_set_yaml_ok obj=%s bytes=%d", obj_name, len(data))
+            raise DocumentFormatError(
+                f"Unable to encode YAML at {self._object_name(filename)}"
+            ) from exc
+        self._blobs.put_bytes(filename, data, content_type="application/yaml")
 
     def list_yaml(self, prefix_within_store: str) -> list[dict | list]:
-        """List all `.yaml` objects under `<self._prefix><prefix_within_store>`.
-        Returns parsed values; silently drops objects that fail to parse.
-        Returns [] on any list-API failure."""
-        full_prefix = self._prefix + prefix_within_store
-        logger.info("gcs_list_yaml_attempt bucket=%s prefix=%s", self._bucket_name, full_prefix)
-        try:
-            blobs = list(
-                self._lazy_client()
-                .bucket(self._bucket_name)
-                .list_blobs(prefix=full_prefix)
-            )
-        except Exception as exc:
-            logger.warning("gcs_list_yaml_failed prefix=%s: %s: %s", full_prefix, type(exc).__name__, exc)
-            return []
+        """List YAML documents, skipping only malformed individual files."""
         out: list[dict | list] = []
-        for blob in blobs:
-            if not blob.name.endswith(".yaml"):
+        for name in self._blobs.list_names(prefix_within_store):
+            if not name.endswith((".yaml", ".yml")):
                 continue
             try:
-                parsed = yaml.safe_load(blob.download_as_bytes().decode("utf-8"))
-            except Exception as exc:
-                logger.warning("gcs_list_yaml_item_failed obj=%s: %s: %s", blob.name, type(exc).__name__, exc)
+                parsed = self.get_yaml(name)
+            except DocumentFormatError as exc:
+                document_logger.warning("Skipping malformed document: %s", exc)
                 continue
             if parsed is not None:
                 out.append(parsed)
-        logger.info("gcs_list_yaml_ok prefix=%s n=%d", full_prefix, len(out))
         return out
 
     def delete(self, filename: str) -> None:
-        """Delete a single object by filename. Silent on NotFound; warns on
-        other errors. Always returns None — callers that want idempotent
-        DELETE semantics get them for free."""
-        obj_name = self._json_object_name(filename)
-        logger.info("gcs_delete_attempt bucket=%s obj=%s", self._bucket_name, obj_name)
+        """Delete an object; an already-missing object is still success."""
         try:
-            self._lazy_client().bucket(self._bucket_name).blob(obj_name).delete()
-        except Exception as exc:
-            exc_name = type(exc).__name__
-            if "NotFound" not in exc_name and "404" not in str(exc):
-                logger.warning("gcs_delete_failed obj=%s: %s: %s", obj_name, exc_name, exc)
-            else:
-                logger.info("gcs_delete_miss obj=%s", obj_name)
-            return
-        logger.info("gcs_delete_ok obj=%s", obj_name)
+            self._blobs.delete(filename)
+        except BlobNotFoundError:
+            pass
 
 
 _KINDS: tuple[str, ...] = (
@@ -346,7 +317,7 @@ _CACHE_VERSIONS: dict[str, str] = {
 }
 
 
-def build_l2_stores(app) -> dict[str, dict[str, GcsObjectStore]]:
+def build_l2_stores(app) -> dict[str, dict[str, CacheObjectStore]]:
     """Return a 2-level dict of named GCS stores per (retention_class, kind),
     or ``{}`` if ``GCS_CACHE_BUCKET`` is unset.
 
@@ -397,7 +368,7 @@ def build_l2_stores(app) -> dict[str, dict[str, GcsObjectStore]]:
     project = app.config.get("GCS_CACHE_PROJECT")
     return {
         retention: {
-            kind: GcsObjectStore(
+            kind: CacheObjectStore(
                 bucket,
                 prefix=f"{prefix}{retention}/{kind}/{_CACHE_VERSIONS[kind]}/",
                 project=project,
@@ -408,7 +379,7 @@ def build_l2_stores(app) -> dict[str, dict[str, GcsObjectStore]]:
     }
 
 
-def build_info_store(app) -> GcsObjectStore | None:
+def build_info_store(app) -> DocumentObjectStore | None:
     """Build a store rooted at `<prefix>info/` for marker files (longlived-
     versions registry, etc.). Lives outside both retention-class subtrees
     so the lifecycle rules don't sweep it. Returns None when GCS is not
@@ -420,10 +391,10 @@ def build_info_store(app) -> GcsObjectStore | None:
     if not prefix.endswith("/"):
         prefix = prefix + "/"
     project = app.config.get("GCS_CACHE_PROJECT")
-    return GcsObjectStore(bucket, prefix=f"{prefix}info/", project=project)
+    return DocumentObjectStore(bucket, prefix=f"{prefix}info/", project=project)
 
 
-def build_userdata_store(app) -> GcsObjectStore | None:
+def build_userdata_store(app) -> DocumentObjectStore | None:
     """Build a store rooted at `<prefix>userdata/` for per-user JSON/YAML
     state (currently: personal recipes — see services/recipes.py).
 
@@ -440,4 +411,4 @@ def build_userdata_store(app) -> GcsObjectStore | None:
     if not prefix.endswith("/"):
         prefix = prefix + "/"
     project = app.config.get("GCS_CACHE_PROJECT")
-    return GcsObjectStore(bucket, prefix=f"{prefix}userdata/", project=project)
+    return DocumentObjectStore(bucket, prefix=f"{prefix}userdata/", project=project)

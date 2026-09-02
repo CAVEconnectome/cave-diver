@@ -205,7 +205,7 @@ def test_every_kind_has_a_current_version_fixture():
 @pytest.mark.parametrize("kind", sorted(_KINDS))
 def test_round_trip_per_kind(kind: str):
     """Build a synthetic value via the regen script's synthesizer,
-    pickle/unpickle (the same wire format `GcsObjectStore` uses),
+    pickle/unpickle (the same wire format `CacheObjectStore` uses),
     assert schema. Catches custom `__reduce__` regressions and
     dataclass-field-reordering issues."""
     from scripts.regen_cache_fixtures import SYNTHESIZERS

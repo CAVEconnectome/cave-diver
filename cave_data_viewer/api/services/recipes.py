@@ -76,7 +76,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
-from .object_store import GcsObjectStore
+from .object_store import DocumentObjectStore
 
 logger = logging.getLogger("cdv.recipes")
 
@@ -139,7 +139,11 @@ _EXPLORER_FIELD_LIMITS: dict[str, int | tuple[int, int]] = {
     "emb": 200,
     "cells": 1_000,
     "scope_mode": 32,
-    "x": 200, "y": 200, "color": 200, "size": 200, "cmap": 64,
+    "x": 200,
+    "y": 200,
+    "color": 200,
+    "size": 200,
+    "cmap": 64,
     "growth_space": 64,
     "growth_reduction": 64,
     "decoration_tables": (50, 200),
@@ -205,7 +209,7 @@ def _ds_prefix(user_id: int, ds: str) -> str:
 
 
 def list_recipes(
-    store: GcsObjectStore, user_id: int, ds: str
+    store: DocumentObjectStore, user_id: int, ds: str
 ) -> tuple[list[dict], int]:
     """Return (valid_recipes, invalid_count) for the user under `ds`.
 
@@ -215,9 +219,9 @@ def list_recipes(
     aren't showing up; the items themselves stay on disk untouched (the
     user can re-create or download them out-of-band).
 
-    Returns ([], 0) on GCS error (matches the store's silent-failure
-    pattern). Non-dict items are dropped silently (impossible via
-    put_recipe today; defensive against a future bug)."""
+    Storage failures propagate so the API does not present an outage as an
+    empty recipe catalog. Non-dict items are dropped silently (impossible
+    via put_recipe today; defensive against a future bug)."""
     raw = store.list_yaml(_ds_prefix(user_id, ds))
     valid: list[dict] = []
     invalid = 0
@@ -231,13 +235,16 @@ def list_recipes(
             invalid += 1
             logger.warning(
                 "user=%s ds=%s id=%s: skipping recipe with missing/unknown kind=%r",
-                user_id, ds, item.get("id"), kind,
+                user_id,
+                ds,
+                item.get("id"),
+                kind,
             )
     return valid, invalid
 
 
 def get_recipe(
-    store: GcsObjectStore, user_id: int, ds: str, recipe_id: str
+    store: DocumentObjectStore, user_id: int, ds: str, recipe_id: str
 ) -> dict | None:
     """Fetch one recipe. Returns None on absence. Raises
     LegacyRecipeError if the stored document is missing a recognized
@@ -261,7 +268,7 @@ def get_recipe(
 
 
 def put_recipe(
-    store: GcsObjectStore,
+    store: DocumentObjectStore,
     user_id: int,
     ds: str,
     recipe_id: str,
@@ -320,7 +327,7 @@ def put_recipe(
 
 
 def delete_recipe(
-    store: GcsObjectStore, user_id: int, ds: str, recipe_id: str
+    store: DocumentObjectStore, user_id: int, ds: str, recipe_id: str
 ) -> None:
     """Idempotent — silent on missing object."""
     assert_recipe_id(recipe_id)
@@ -387,13 +394,10 @@ def _require_kind(d: dict) -> str:
     unknown so the client UI can render the right hint."""
     kind = d.get("kind")
     if kind is None:
-        raise RecipeValidationError(
-            f"kind: required (one of: {sorted(ALLOWED_KINDS)})"
-        )
+        raise RecipeValidationError(f"kind: required (one of: {sorted(ALLOWED_KINDS)})")
     if not isinstance(kind, str) or kind not in ALLOWED_KINDS:
         raise RecipeValidationError(
-            f"kind: unknown value {kind!r} "
-            f"(server supports {sorted(ALLOWED_KINDS)})"
+            f"kind: unknown value {kind!r} (server supports {sorted(ALLOWED_KINDS)})"
         )
     return kind
 
@@ -414,8 +418,7 @@ def _resolve_schema_version(value: object) -> int:
     if value not in SUPPORTED_SCHEMA_VERSIONS:
         supported = sorted(SUPPORTED_SCHEMA_VERSIONS)
         raise RecipeValidationError(
-            f"version: unsupported schema version {value} "
-            f"(server supports {supported})"
+            f"version: unsupported schema version {value} (server supports {supported})"
         )
     return value
 
@@ -481,13 +484,12 @@ def _enforce_limits_map(
                 for entry in value:
                     if isinstance(entry, str) and len(entry) > max_per_entry:
                         raise RecipeValidationError(
-                            f"{full}: entry too long "
-                            f"({len(entry)} > {max_per_entry})"
+                            f"{full}: entry too long ({len(entry)} > {max_per_entry})"
                         )
 
 
 def _enforce_count_cap(
-    store: GcsObjectStore, user_id: int, ds: str, recipe_id: str
+    store: DocumentObjectStore, user_id: int, ds: str, recipe_id: str
 ) -> None:
     """If this PUT would create a NEW recipe (id not already present) and
     the user is at the cap, refuse. An overwrite of an existing id never

@@ -21,9 +21,8 @@ top of that.
 
 The set of datastacks the SPA picker offers is exactly the set of
 `<datastack>.yaml` files the deployment ships in its config locations
-(bundled `config/datastacks/`, in-wheel `_bundled_config/datastacks/`,
-and any `CDV_DATASTACK_CONFIG_DIR` operator override — the union of
-stems across all three). **Each deployment should ship only YAMLs for
+(`/app/config/datastacks/` and any `CDV_DATASTACK_CONFIG_DIR` operator
+override — the union of stems across both). **Each deployment should ship only YAMLs for
 datastacks that live on its own CAVE cluster.**
 
 Why: CAVE's per-datastack `local_server` field names which cluster
@@ -49,30 +48,24 @@ against an expected value, fail on mismatch).
 
 ## Where the YAML lives
 
-The loader checks three locations (last wins on conflict):
+The loader checks two locations (last wins on conflict):
 
-1. **Repo root** — `config/datastacks/<datastack>.yaml`. The bundled
-   defaults that ship with the source tree and (via hatchling
-   `force-include`) inside the wheel.
-2. **In-wheel copy** — `cave_data_viewer/_bundled_config/datastacks/<datastack>.yaml`.
-   Same content as the repo-root location; resolved this way for
-   pure-wheel installs where the source tree isn't on disk.
-3. **Operator override** — `$CDV_DATASTACK_CONFIG_DIR/<datastack>.yaml`,
-   if the env var is set. Wins over both bundled locations, so a
+1. **Runtime config root** — `config/datastacks/<datastack>.yaml`. In the
+   container this is `/app/config/datastacks/`, supplied by a deployment
+   mount. The image and wheel contain no built-in deployment config.
+2. **Operator override** — `$CDV_DATASTACK_CONFIG_DIR/<datastack>.yaml`,
+   if the env var is set. Wins over the runtime config root, so a
    deployment can ship its own datastack configs without forking the
-   package (typical Docker/K8s setup: bind-mount a ConfigMap onto
-   `/etc/cdv/datastacks` — the default `CDV_DATASTACK_CONFIG_DIR`
-   inside the published image).
+   package.
 
 Cache is keyed on the mtimes of all candidate paths, so editing any of
 them in dev invalidates the entry on the next request — no server
 restart.
 
-A datastack with no YAML in any location falls back to schema defaults:
-`live_mode: true`, no cell-id lookup, no synapse override (inherits
-aligned-volume), no warming, no tours. That's a usable but bare-bones
-configuration; the SPA loads, the partners table works, but the
-landing page is empty and the cell-id input is hidden.
+A directly requested datastack with no YAML falls back to schema defaults, but
+it is not listed in the SPA picker. A deployment with no datastack YAMLs starts
+successfully with an empty picker; `cdv-check-config` treats that as an error by
+default so a missing mount cannot pass CI unnoticed.
 
 ## Top-level structure
 
@@ -85,8 +78,6 @@ landing page is empty and the cell-id input is hidden.
 | `root_id_lookup_alt_tables` | `[RootIdLookupAltTable]` (or `[string]`) | `[]` | optional | Additional annotation tables walked after the main table for the reverse lookup, typically for cells whose primary annotation has been split or merged out. Mix of bare strings and blocks is supported. |
 | `decoration_warmup` | `DecorationWarmup?` | `null` (off) | optional | Periodic background refresh of decoration tables. K8s/HPA users probably want this on; dev users almost never. |
 | `feature_explorer` | `FeatureExplorerConfig?` | `null` | optional | Enables /explore for this datastack. Block contains `enabled: bool` + optional `cell_id_source_table: string?`. The embedding catalog directory is computed from `CDV_FEATURE_TABLES_BASE_URI` + the datastack name — no per-datastack manifest URI to configure. |
-| `examples` | `[Example]` | `[]` | optional | Fully-specified workspace states for the landing page. Click *Open* to land on the configured workspace. |
-| `recipes` | `[Recipe]` | `[]` | optional | Configuration overlays for the landing page. Click *Apply* to merge the recipe into the user's current cell. |
 
 Nothing in this list is *required* — a strictly empty YAML is valid.
 The fields you should think hardest about are `live_mode` (releases

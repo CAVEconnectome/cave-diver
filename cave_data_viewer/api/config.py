@@ -23,11 +23,20 @@ _DEFAULTS = {
     # pays a synchronous fetch and any error surfaces loudly.
     "CACHE_EMBEDDING_MANIFEST_SOFT_TTL_SECONDS": 5 * 60,
     "CACHE_EMBEDDING_MANIFEST_HARD_TTL_SECONDS": 60 * 60,
+    "CACHE_RECIPE_CATALOG_SOFT_TTL_SECONDS": 5 * 60,
+    "CACHE_RECIPE_CATALOG_HARD_TTL_SECONDS": 24 * 60 * 60,
     "DECORATION_REVALIDATION_WORKERS": 4,
+    # Shared by small operator-controlled catalogs (feature-table manifests
+    # and dataset recipe overlays). RevalidationExecutor deduplicates by its
+    # namespaced key, so repeated stale requests cannot spawn a thread storm.
+    "CATALOG_REVALIDATION_WORKERS": 2,
     "LINK_TEMPLATE_DIR": None,
     "PLOT_TEMPLATE_DIR": None,
     "DATASTACK_CONFIG_DIR": None,
     "ALIGNED_VOLUME_CONFIG_DIR": None,
+    # Deployment-independent dataset content. RecipeRegistry overlays
+    # `<base>/recipes/<datastack>/*.yaml` on deployment-backed recipes.
+    "CONTENT_BASE_URI": None,
     # GCS-backed L2 cache. Unset (None) → L2 disabled, every cache is
     # in-process only. When set, decoration mat caches
     # and the synapse-df cache also persist to GCS so cross-pod reads
@@ -69,9 +78,8 @@ def configure_app(app: Flask, overrides: dict | None = None) -> None:
     # `GLOBAL_SERVER` for middle-auth and don't separately set
     # `CDV_GLOBAL_SERVER_ADDRESS`, derive ours from it so the deployment
     # has a single source of truth.
-    if (
-        os.environ.get("CDV_GLOBAL_SERVER_ADDRESS") is None
-        and os.environ.get("GLOBAL_SERVER")
+    if os.environ.get("CDV_GLOBAL_SERVER_ADDRESS") is None and os.environ.get(
+        "GLOBAL_SERVER"
     ):
         bare = os.environ["GLOBAL_SERVER"].strip()
         # Allow operators to set either `host` or `https://host`; normalize

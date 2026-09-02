@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from cave_data_viewer.api.services.blob_store import BlobStoreError
 from cave_data_viewer.tools.warm_cache import (
     _format_elapsed,
     _update_marker_file,
@@ -25,6 +26,7 @@ from cave_data_viewer.tools.warm_cache import (
 
 
 # --- Marker-file merge tests --------------------------------------------------
+
 
 def _make_app_with_info_store():
     """Build a minimal stand-in for the Flask app that our marker-file
@@ -45,7 +47,9 @@ def test_marker_file_creates_initial_entry_when_file_missing():
     fake_store.get_json.return_value = None  # missing file
 
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires="2028-01-15",
+        datastack="ds_x",
+        mat_version=1764,
+        expires="2028-01-15",
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -72,11 +76,17 @@ def test_marker_file_upserts_target_version_preserving_others():
         "datastack": "ds_x",
         "longlived_versions": [
             {"version": 1500, "marked_at": "2025-01-01T00:00:00Z"},
-            {"version": 1764, "marked_at": "2025-06-01T00:00:00Z", "expires_at": "2027-06-01"},
+            {
+                "version": 1764,
+                "marked_at": "2025-06-01T00:00:00Z",
+                "expires_at": "2027-06-01",
+            },
         ],
     }
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires="2028-01-15",
+        datastack="ds_x",
+        mat_version=1764,
+        expires="2028-01-15",
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -102,7 +112,9 @@ def test_marker_file_appends_new_version_in_sorted_order():
         "longlived_versions": [{"version": 2000, "marked_at": "..."}],
     }
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1500, expires=None,
+        datastack="ds_x",
+        mat_version=1500,
+        expires=None,
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -121,7 +133,9 @@ def test_marker_file_uses_cache_ds_for_filename_and_datastack_field():
     fake_store = MagicMock()
     fake_store.get_json.return_value = None
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires=None,
+        datastack="ds_x",
+        mat_version=1764,
+        expires=None,
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -139,17 +153,42 @@ def test_marker_file_exits_when_bucket_unconfigured():
     app = MagicMock()
     app.config = {"GCS_CACHE_BUCKET": None}
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires=None,
+        datastack="ds_x",
+        mat_version=1764,
+        expires=None,
     )
-    with patch(
-        "cave_data_viewer.api.services.object_store.build_info_store",
-        return_value=None,
-    ), pytest.raises(SystemExit) as exc_info:
+    with (
+        patch(
+            "cave_data_viewer.api.services.object_store.build_info_store",
+            return_value=None,
+        ),
+        pytest.raises(SystemExit) as exc_info,
+    ):
         _update_marker_file(app, args, cache_ds="ds_x")
     assert exc_info.value.code == 5
 
 
+def test_marker_file_does_not_report_success_when_write_fails(capsys):
+    app = _make_app_with_info_store()
+    fake_store = MagicMock()
+    fake_store.get_json.return_value = None
+    fake_store.set_json.side_effect = BlobStoreError("GCS unavailable")
+    args = argparse.Namespace(datastack="ds_x", mat_version=1764, expires=None)
+
+    with (
+        patch(
+            "cave_data_viewer.api.services.object_store.build_info_store",
+            return_value=fake_store,
+        ),
+        pytest.raises(BlobStoreError),
+    ):
+        _update_marker_file(app, args, cache_ds="ds_x")
+
+    assert "[mark]" not in capsys.readouterr().out
+
+
 # --- Result formatting --------------------------------------------------------
+
 
 def test_format_elapsed_under_a_minute_uses_seconds():
     assert _format_elapsed(43.7) == "43.7s"

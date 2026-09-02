@@ -17,10 +17,11 @@ docker run --rm -p 8000:8000 \
 ```
 
 For **production**, additionally set: `CDV_FEATURE_TABLES_BASE_URI`
-(GCS), `CDV_GCS_CACHE_BUCKET` (L2 cache), and the `PYTHONUNBUFFERED=1`
-runtime knob — already baked into the image. Mount a service-account
-cave-secret at `/app/.cloudvolume/secrets/cave-secret.json` if any
-datastack YAML enables `decoration_warmup.enabled: true`.
+(GCS), `CDV_CONTENT_BASE_URI` (when dataset recipes are GCS-managed),
+`CDV_GCS_CACHE_BUCKET` (L2 cache), and the `PYTHONUNBUFFERED=1` runtime
+knob — already baked into the image. Mount a service-account cave-secret
+at `/app/.cloudvolume/secrets/cave-secret.json` only if a datastack YAML
+enables `decoration_warmup.enabled: true`.
 
 For **local development** (no Docker), additionally set:
 `CDV_DEV_AUTH_BYPASS=1` and `CDV_PORT=5001` (AirPlay squats on 5000).
@@ -40,7 +41,9 @@ plain-vanilla single-pod deployment.
 |---|---|---|---|
 | `CDV_PORT` | int | `8000` (Docker), `5001` (`run_api.py`) | Bind port. Docker image's gunicorn CMD reads this; the dev runner reads this. |
 | `CDV_WORKERS` | int | `1` | Gunicorn worker count. **Leave at 1.** The SWR ticket/poll flow is per-process — a ticket minted in worker A isn't visible to worker B, so a poll that lands on the wrong worker reports "no such ticket". The GCS L2 cache covers cross-pod and cross-restart sharing (cold workers promote from L2 in ~30 ms instead of refetching from CAVE), but ticket locality is still per-process. Multi-pod scaling uses sticky-session ingress; within a pod, stay single-worker. |
+| `CDV_THREADS` | int | `8` | Per-pod Gunicorn `gthread` concurrency. Scale CPU/memory and pod count around this value; do not substitute additional worker processes. |
 | `CDV_TIMEOUT` | int (seconds) | `120` | Gunicorn worker timeout. Sized for cold CAVE fetches on heavily-connected neurons (synapse + cell-type + soma fetches can stack to 30s+ on first request). |
+| `CDV_GRACEFUL_TIMEOUT` | int (seconds) | `90` | Gunicorn's graceful worker-shutdown window. The Kubernetes pod termination grace must be longer (the chart defaults to 120s) so the worker-exit hook still has time to stop refreshers and drain pending GCS writes. |
 | `CDV_SPA_DIR` | path | `frontend/dist` (relative to `WORKDIR`) | Where the built React SPA lives. Override if you've built into a non-default path. |
 | `CDV_CORS_ORIGINS` | comma-separated list | `http://localhost:5173` | Allowed cross-origin origins for the API. Vite dev server is the local-dev default; production deployments override with the public frontend origin(s). |
 | `CDV_SPELUNKER_URL` | URL | `https://spelunker.cave-explorer.org` | Base URL the backend uses when minting Neuroglancer links. |
@@ -74,6 +77,7 @@ YAMLs on top.
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `CDV_FEATURE_TABLES_BASE_URI` | URI (`file://`, `gs://`) | `file://<repo>/config/` | Base for the feature-table catalog. The loader joins this with `feature_tables/<datastack>/` to find per-datastack feature-table YAMLs. Default points at the repo's `config/`; override with `gs://my-bucket/` to host the catalog in GCS. Trailing slash optional. |
+| `CDV_CONTENT_BASE_URI` | URI (`file://`, `gs://`) | unset | Base for deployment-independent dataset content. RecipeRegistry joins this with `recipes/<datastack>/` and overlays those YAMLs on deployment-backed recipes by id. Unset means deployment recipes only. Trailing slash optional. |
 | `CDV_DATASTACK_CONFIG_DIR` | dir path | unset | Extra datastack YAMLs. Each `<ds>.yaml` here wins over the same-named file under `<repo>/config/datastacks/`. Useful for ConfigMap injection. |
 | `CDV_ALIGNED_VOLUME_CONFIG_DIR` | dir path | unset | Same pattern, for `aligned_volumes/<av>.yaml`. |
 | `CDV_RECIPES_CONFIG_DIR` | dir path | unset | Built-in recipes override. Replaces (not merges) the per-datastack list under `<repo>/config/recipes/<ds>/`. |
@@ -87,22 +91,22 @@ preamble) — without a `config/` bind-mount the picker is empty by
 design. The `CDV_*_CONFIG_DIR` overrides exist for layered deployment
 scenarios (K8s ConfigMap-per-datastack) on top of the base mount.
 
-## GCS L2 cache
+## GCS storage and L2 cache
 
-The L2 cache persists decoration and synapse-df cache entries to GCS so
-cold pods promote L2 entries to L1 in ~30ms instead of paying a
-multi-second CAVE refetch. Off by default; turn on by setting the
-bucket.
+The configured bucket persists decoration and synapse-df cache entries, marker
+documents, and personal recipes. Cache operations are fail-open; durable
+document operations report storage failures to their API or CLI caller. Off by
+default; turn on by setting the bucket.
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `CDV_GCS_CACHE_BUCKET` | string (bucket name, no `gs://`) | unset | When set, enables the L2 cache. ADC supplies auth. |
+| `CDV_GCS_CACHE_BUCKET` | string (bucket name, no `gs://`) | unset | When set, enables the L2 cache, marker documents, and personal recipe storage. ADC supplies auth. |
 | `CDV_GCS_CACHE_PREFIX` | string | `cache/` | Object-name prefix inside the bucket. Use distinct prefixes (`cdv-prod/cache/`, `cdv-staging/cache/`) to share one bucket across environments. |
 | `CDV_GCS_CACHE_PROJECT` | string (GCP project ID) | unset | Billing/quota project for GCS calls. Needed when the runtime auth identity does not embed a project (e.g. end-user ADC from `gcloud auth application-default login`); service accounts and Workload Identity bindings carry a project natively and don't need this. |
 
-Standard Google-library env vars also apply when the L2 cache (or the
-`gs://` feature-table catalog) is in use: `GOOGLE_APPLICATION_CREDENTIALS`
-for service-account keyfile auth, etc. These are read by `google-cloud-storage`
+Standard Google-library env vars also apply when the L2 cache or a `gs://`
+feature-table/recipe catalog is in use: `GOOGLE_APPLICATION_CREDENTIALS` for
+service-account keyfile auth, etc. These are read by `google-cloud-storage`
 directly, not by CDV.
 
 ## Cache TTLs
@@ -124,7 +128,10 @@ them. All values are in seconds.
 | `CDV_CACHE_DECORATION_LIVE_HARD_TTL_SECONDS` | `1800` (30m) | Same, hard. |
 | `CDV_CACHE_EMBEDDING_MANIFEST_SOFT_TTL_SECONDS` | `300` (5m) | Feature-table catalog freshness window. Lower this when iterating on a `feature_tables/<ds>/` directory; manifest edits propagate within this interval. |
 | `CDV_CACHE_EMBEDDING_MANIFEST_HARD_TTL_SECONDS` | `3600` (1h) | Manifest hard TTL. Past this, next caller pays a synchronous fetch and any error surfaces loudly. |
+| `CDV_CACHE_RECIPE_CATALOG_SOFT_TTL_SECONDS` | `300` (5m) | Dataset recipe-catalog freshness window. Stale catalogs are served immediately and refreshed in the background. |
+| `CDV_CACHE_RECIPE_CATALOG_HARD_TTL_SECONDS` | `86400` (24h) | Maximum age of the last-known-good dataset recipe overlay. Past this, a failed synchronous refresh falls back to deployment recipes. |
 | `CDV_DECORATION_REVALIDATION_WORKERS` | `4` | Thread pool size for background SwrCache revalidations. |
+| `CDV_CATALOG_REVALIDATION_WORKERS` | `2` | Shared deduplicating worker count for stale feature-table manifests and dataset recipe catalogs. |
 | `CDV_LONGLIVED_VERSIONS_TTL_SECONDS` | `300` (5m) | Staleness window for the per-pod long-lived-versions marker-file cache. Lower = operator's `cdv-warm-cache` mark takes effect faster across pods; higher = fewer GCS reads. Served values are always correct; only the choice of L2 partition lags. |
 
 ## Type coercion rules
@@ -152,7 +159,8 @@ identical in spirit but skip the type coercion (all string-valued):
 - `CDV_FEATURE_TABLES_BASE_URI` — URI string, normalized to end in `/`.
 - `CDV_SPA_DIR` — path string.
 - `CDV_RECIPES_CONFIG_DIR`, `CDV_EXAMPLES_CONFIG_DIR` — directory paths.
-- `CDV_PORT`, `CDV_WORKERS`, `CDV_TIMEOUT` — runtime knobs read by the
+- `CDV_PORT`, `CDV_WORKERS`, `CDV_THREADS`, `CDV_TIMEOUT`,
+  `CDV_GRACEFUL_TIMEOUT` — runtime knobs read by the
   Dockerfile's gunicorn CMD and by `run_api.py`.
 
 ## Worked examples

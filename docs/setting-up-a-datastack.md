@@ -15,9 +15,17 @@ This guide walks you through everything needed to add a new CAVE datastack to th
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-All four are loaded once at app boot. Editing any of them requires a pod restart in production; the dev backend reloads YAML edits via mtime check.
+Datastack/aligned-volume YAML and deployment recipes/examples come from the
+mounted deployment bundle. Dataset recipes and feature-table catalogs may
+instead live under their GCS base URI; those layers use SWR caching so content
+updates propagate without rebuilding or restarting the pod.
 
-In production these directories are injected as ConfigMaps via helm. Locally they live under `config/` in the repo and are bundled into the wheel via hatchling `force-include`. Environment-variable overrides (`CDV_DATASTACK_CONFIG_DIR`, `CDV_ALIGNED_VOLUME_CONFIG_DIR`, `CDV_RECIPES_CONFIG_DIR`, `CDV_EXAMPLES_CONFIG_DIR`) let a deployment point at an injected directory without changing the wheel.
+The wheel and container image deliberately ship no deployment config. Helm
+mounts the deployment bundle at `/app/config`; local Docker does the same with
+one of the checked-in bundles such as `config_minnie/` or `config_v1dd/`.
+Environment-variable overrides (`CDV_DATASTACK_CONFIG_DIR`,
+`CDV_ALIGNED_VOLUME_CONFIG_DIR`, `CDV_RECIPES_CONFIG_DIR`,
+`CDV_EXAMPLES_CONFIG_DIR`) can point each loader at a different mounted path.
 
 Helper scripts:
 
@@ -207,9 +215,9 @@ When `source.uri` IS set explicitly (e.g. a parquet shared by two datastacks; a 
 
 | Deployment | `CDV_FEATURE_TABLES_BASE_URI` | Files at |
 |---|---|---|
-| Local source install | unset | `<repo>/config/feature_tables/<ds>/` |
-| Local Docker (bundled) | unset | `/app/config/feature_tables/<ds>/` (baked into image) |
-| Local Docker (bind-mounted) | `file:///etc/cdv/` | `/etc/cdv/feature_tables/<ds>/` (bind-mount) |
+| Local source install | `file://<bundle>/` | `<bundle>/feature_tables/<ds>/` |
+| Local Docker (bind-mounted) | unset | `/app/config/feature_tables/<ds>/` (bind-mount) |
+| Local Docker (alternate mount) | `file:///etc/cdv/` | `/etc/cdv/feature_tables/<ds>/` (bind-mount) |
 | K8s production | `gs://cdv-cache/` | `gs://cdv-cache/feature_tables/<ds>/` |
 
 Manifests are cached with SWR semantics (soft TTL ~5 min) so edits to the GCS prefix propagate to running pods without a restart.
@@ -334,8 +342,13 @@ A file that fails any of these is logged as a warning at boot and skipped; the r
 1. Build the desired state interactively in `/neuron` (or `/explore`).
 2. Open the Sidebar's Share/Save section, click "Save as my recipe".
 3. Click the YAML button on the saved recipe row → download.
-4. Move the downloaded file into `config/recipes/<ds>/<id>.yaml`, rename the file to match the recipe's `id` field.
-5. Open a PR. The shipped recipe loads on the next pod restart.
+4. Move the downloaded `<id>.yaml` file into `config/recipes/<ds>/`. The
+   export is already the versioned, one-recipe-per-file format consumed by
+   `RecipeRegistry`.
+5. To replace the generated personal id with a stable operator-facing id,
+   change both the YAML's `id` and its filename stem to the same value.
+6. Run `uv run cdv-check-config --config-root <deployment-config-dir>`.
+7. Open a PR. The shipped recipe loads on the next pod restart.
 
 ---
 

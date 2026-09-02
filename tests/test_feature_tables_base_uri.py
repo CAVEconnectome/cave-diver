@@ -1,11 +1,7 @@
 """Tests for CDV_FEATURE_TABLES_BASE_URI wiring into app.config."""
 
-import os
-from pathlib import Path
-
-import pytest
-
 from cave_data_viewer.api import create_app
+from cave_data_viewer.api.services.datastack_config import _REPO_ROOT_CONFIG
 
 
 def test_base_uri_defaults_to_repo_config_when_env_unset(monkeypatch):
@@ -15,9 +11,10 @@ def test_base_uri_defaults_to_repo_config_when_env_unset(monkeypatch):
     uri = app.config["FEATURE_TABLES_BASE_URI"]
     assert uri.startswith("file://")
     assert uri.endswith("/")  # convention: directory URIs end in /
-    # The default points at one of the bundled config locations.
-    path = uri[len("file://"):]
-    assert Path(path).is_dir(), f"default base URI path does not exist: {path}"
+    # No bundled defaults is a supported deployment: the target directory
+    # may be absent, in which case the catalog is simply empty. Pin the
+    # deterministic target rather than requiring that optional directory.
+    assert uri == f"file://{_REPO_ROOT_CONFIG}/"
 
 
 def test_base_uri_from_env_overrides_default(monkeypatch):

@@ -105,11 +105,8 @@ export function ExplorerShareMenu({ ds }: Props) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    const slug = recipe.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "");
-    a.download = `${slug || recipe.id}.recipe.yaml`;
+    // RecipeRegistry requires the filename stem to equal the recipe id.
+    a.download = `${recipe.id}.yaml`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

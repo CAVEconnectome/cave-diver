@@ -4,9 +4,9 @@ from cachetools.keys import hashkey
 from flask import Blueprint, current_app, jsonify, request
 
 from ..auth import auth_required
-from ..caches import table_meta_cache
 from ..errors import ApiError
 from ._helpers import request_client_or_401
+from ..services.cache_accessors import get_table_meta_cache
 from ..services.datastack_config import (
     cached_datastack_info,
     latest_valid_mat_version,
@@ -45,27 +45,32 @@ def info(ds: str):
     # crash on partial responses.
     info_dict = cached_datastack_info(ds, client) or {}
     cfg = load_datastack_config(ds)
-    return jsonify({
-        "datastack": ds,
-        "aligned_volume": info_dict.get("aligned_volume", {}),
-        "viewer_site": info_dict.get("viewer_site"),
-        "soma_table": info_dict.get("soma_table"),
-        "synapse_table": info_dict.get("synapse_table"),
-        "voxel_resolution": info_dict.get("viewer_resolution_x") and [
-            info_dict.get("viewer_resolution_x"),
-            info_dict.get("viewer_resolution_y"),
-            info_dict.get("viewer_resolution_z"),
-        ],
-        "live_mode": cfg.live_mode,
-    })
+    return jsonify(
+        {
+            "datastack": ds,
+            "aligned_volume": info_dict.get("aligned_volume", {}),
+            "viewer_site": info_dict.get("viewer_site"),
+            "soma_table": info_dict.get("soma_table"),
+            "synapse_table": info_dict.get("synapse_table"),
+            "voxel_resolution": info_dict.get("viewer_resolution_x")
+            and [
+                info_dict.get("viewer_resolution_x"),
+                info_dict.get("viewer_resolution_y"),
+                info_dict.get("viewer_resolution_z"),
+            ],
+            "live_mode": cfg.live_mode,
+        }
+    )
 
 
 @bp.route("/<ds>/versions")
 @auth_required
 def versions(ds: str):
+    cache = get_table_meta_cache()
     cache_key = hashkey("versions", ds)
-    if cache_key in table_meta_cache:
-        return jsonify(table_meta_cache[cache_key])
+    hit = cache.get(cache_key)
+    if hit is not None:
+        return jsonify(hit[0])
     mat_version = request.args.get("mat_version") or None
     try:
         client = request_client_or_401(ds, mat_version)
@@ -76,14 +81,18 @@ def versions(ds: str):
         raise ApiError(502, "cave_upstream", str(exc)) from exc
     out = []
     for entry in metadata:
-        out.append({
-            "version": entry["version"],
-            "expires_on": entry["expires_on"].isoformat() if entry.get("expires_on") else None,
-            "valid": entry.get("valid", True),
-        })
+        out.append(
+            {
+                "version": entry["version"],
+                "expires_on": entry["expires_on"].isoformat()
+                if entry.get("expires_on")
+                else None,
+                "valid": entry.get("valid", True),
+            }
+        )
     out.sort(key=lambda v: v["version"], reverse=True)
     payload = {"versions": out}
-    table_meta_cache[cache_key] = payload
+    cache.set(cache_key, payload)
     return jsonify(payload)
 
 
@@ -114,16 +123,18 @@ def _project_metadata(meta: dict) -> dict:
 _VIEW_METADATA_WORKERS = 8
 
 
-def _fetch_view_metadata(client, ds: str, mat_version: int, view_name: str) -> dict | None:
+def _fetch_view_metadata(
+    client, cache, ds: str, mat_version: int, view_name: str
+) -> dict | None:
     """Fetch one view's metadata and project it. Caches per-(ds, mv, view)
     so a future request hits the per-view cache even if the list-level
     cache rolls over. Failures return None and are NOT cached — descriptions
     aren't critical, so we'd rather retry than serve a stale negative.
     """
     cache_key = hashkey("view_metadata", ds, mat_version, view_name)
-    cached = table_meta_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    hit = cache.get(cache_key)
+    if hit is not None:
+        return hit[0]
     try:
         meta = client.materialize.get_view_metadata(view_name)
     except Exception:
@@ -131,13 +142,14 @@ def _fetch_view_metadata(client, ds: str, mat_version: int, view_name: str) -> d
     if not isinstance(meta, dict):
         return None
     projected = _project_metadata(meta)
-    table_meta_cache[cache_key] = projected
+    cache.set(cache_key, projected)
     return projected
 
 
 @bp.route("/<ds>/tables")
 @auth_required
 def tables(ds: str):
+    cache = get_table_meta_cache()
     mv_raw = request.args.get("mat_version") or None
     live_mode = is_live(mv_raw)
     # Cache key uses the literal request mode ("live" or the integer version)
@@ -145,8 +157,9 @@ def tables(ds: str):
     # mirrors the requested `mat_version` field and we don't want one to
     # poison the other even when their internal table set is the same.
     cache_key = hashkey("tables_and_views", ds, "live" if live_mode else int(mv_raw))
-    if cache_key in table_meta_cache:
-        return jsonify(table_meta_cache[cache_key])
+    hit = cache.get(cache_key)
+    if hit is not None:
+        return jsonify(hit[0])
     try:
         client = request_client_or_401(ds, mv_raw)
     except ApiError:
@@ -166,7 +179,8 @@ def tables(ds: str):
         effective_version = latest_valid_mat_version(client)
         if effective_version is None:
             raise ApiError(
-                502, "no_valid_mat_versions",
+                502,
+                "no_valid_mat_versions",
                 f"No valid materialization versions available for datastack {ds!r} — "
                 f"cannot resolve 'live' to a concrete table set.",
             )
@@ -215,10 +229,14 @@ def tables(ds: str):
             with ThreadPoolExecutor(
                 max_workers=min(_VIEW_METADATA_WORKERS, len(view_names))
             ) as pool:
-                view_meta = list(pool.map(
-                    lambda v: _fetch_view_metadata(client, ds, effective_version, v),
-                    view_names,
-                ))
+                view_meta = list(
+                    pool.map(
+                        lambda v: _fetch_view_metadata(
+                            client, cache, ds, effective_version, v
+                        ),
+                        view_names,
+                    )
+                )
             for name, meta in zip(view_names, view_meta):
                 item = {"name": name, "kind": "view"}
                 if meta:
@@ -233,7 +251,7 @@ def tables(ds: str):
         "mat_version": None if live_mode else effective_version,
         "effective_mat_version": effective_version,
     }
-    table_meta_cache[cache_key] = payload
+    cache.set(cache_key, payload)
     return jsonify(payload)
 
 
@@ -255,10 +273,12 @@ def tours(ds: str):
     rest of `/datastacks/<ds>/*`.
     """
     registry = current_app.extensions["dcv_recipe_registry"]
-    return jsonify({
-        "datastack": ds,
-        "recipes": registry.recipes(ds),
-    })
+    return jsonify(
+        {
+            "datastack": ds,
+            "recipes": registry.recipes(ds),
+        }
+    )
 
 
 @bp.route("/<ds>/tables/<table>/values")
@@ -280,7 +300,8 @@ def table_values(ds: str, table: str):
         latest = latest_valid_mat_version(client)
         if latest is None:
             raise ApiError(
-                502, "no_valid_mat_versions",
+                502,
+                "no_valid_mat_versions",
                 f"No valid materialization versions available for {ds!r} — "
                 f"cannot resolve 'live' to a unique-values lookup.",
             )
@@ -298,6 +319,7 @@ def table_values(ds: str, table: str):
         get_unique_values_cache,
         unique_values_cache_key,
     )
+
     cache_version = client.materialize.version
     cache_key = unique_values_cache_key(ds, cache_version, table)
     cache = get_unique_values_cache()

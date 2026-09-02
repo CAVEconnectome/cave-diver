@@ -77,8 +77,10 @@ describe("explorerAdapter round-trip", () => {
 
   it("YAML round-trip preserves every explorer field", () => {
     const yaml = explorerAdapter.toYaml(FULL_EXPLORER);
-    const parsed = yamlLoad(yaml) as { recipes: unknown[] };
-    const back = explorerAdapter.fromYaml(parsed.recipes[0], META);
+    const parsed = yamlLoad(yaml) as Record<string, unknown>;
+    expect(parsed.version).toBe(1);
+    expect(parsed.id).toBe(FULL_EXPLORER.id);
+    const back = explorerAdapter.fromYaml(parsed, META);
     expect(back).toEqual(FULL_EXPLORER);
   });
 
@@ -110,19 +112,20 @@ describe("explorerAdapter round-trip", () => {
 });
 
 describe("connectivityAdapter round-trip", () => {
+  const recipe: ConnectivityRecipe = {
+    id: META.id,
+    title: META.title,
+    description: META.description,
+    kind: "connectivity",
+    decoration_tables: ["cell_type", "proofreading"],
+    plots: [],
+    cells: "cell_type.cell_type:eq:5P",
+    hide: ["col_a", "col_b"],
+    show: ["col_c"],
+    coll: ["group_x"],
+  };
+
   it("URL round-trip preserves decoration_tables, cells, hide, show, coll", () => {
-    const recipe: ConnectivityRecipe = {
-      id: META.id,
-      title: META.title,
-      description: META.description,
-      kind: "connectivity",
-      decoration_tables: ["cell_type", "proofreading"],
-      plots: [],
-      cells: "cell_type.cell_type:eq:5P",
-      hide: ["col_a", "col_b"],
-      show: ["col_c"],
-      coll: ["group_x"],
-    };
     const params = connectivityAdapter.applyToParams(new URLSearchParams(), recipe);
     const back = connectivityAdapter.parseFromUrl(params, META);
     expect(back.kind).toBe("connectivity");
@@ -131,5 +134,13 @@ describe("connectivityAdapter round-trip", () => {
     expect(back.hide).toEqual(recipe.hide);
     expect(back.show).toEqual(recipe.show);
     expect(back.coll).toEqual(recipe.coll);
+  });
+
+  it("exports the one-file deployment recipe format", () => {
+    const parsed = yamlLoad(connectivityAdapter.toYaml(recipe)) as Record<string, unknown>;
+    expect(parsed.version).toBe(1);
+    expect(parsed.kind).toBe("connectivity");
+    expect(parsed.id).toBe(recipe.id);
+    expect(parsed).not.toHaveProperty("recipes");
   });
 });

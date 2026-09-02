@@ -32,8 +32,10 @@ for things CAVE doesn't know (spatial transforms, layer bounds, operator
 preferences).
 
 Two execution waves: **discovery in the application layer** (Phase 1 in
-this plan), **Helm/Terragrunt deployment infrastructure** deferred to a
-follow-up once the application changes are exercised locally.
+this plan), followed by **Helm/Terragrunt deployment infrastructure**. The
+deployment substrate now exists in `cave-helm-charts` and
+`terraform-google-cave`; environment-specific file selection and bucket names
+remain in the consuming Terragrunt repository.
 
 ### Reference implementation
 
@@ -232,8 +234,8 @@ Reuses:
 - `make_client_with_token` / `make_client_anonymous`
   (`cave_data_viewer/api/cave.py`) — auth-correct CAVE client.
 - `caveclient.tools.caching.CachedClient` — info-call caching at the
-  client layer (replaces our home-grown `_LazyTTLCache` for that
-  specific use case).
+  client layer. Application-level table/version metadata uses the app-owned,
+  thread-safe `SwrCache` primitive.
 - The existing `useUrlParam`/`useSetUrlParams` hooks for state.
 
 ## Verification

@@ -18,6 +18,8 @@ jobs:
         uses: astral-sh/setup-uv@v5
       - name: Run pytest
         run: uv run pytest
+      - name: Validate deployment config bundles
+        run: uv run cdv-check-config --quiet
 
   frontend:
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 """Tests for `LonglivedRegistry`.
 
-Use a fake `GcsObjectStore`-shaped object (in-memory) so the tests stay
+Use a fake `DocumentObjectStore`-shaped object (in-memory) so the tests stay
 hermetic — no GCS client, no network. The contract under test is:
 - TTL caching: repeated reads inside the window hit the cache
 - Missing marker file → empty set
@@ -17,7 +17,7 @@ from cave_data_viewer.api.services.longlived_registry import LonglivedRegistry
 
 
 class FakeStore:
-    """In-memory `GcsObjectStore`-shaped object. Tracks how many times
+    """In-memory `DocumentObjectStore`-shaped object. Tracks how many times
     `get_json` is called so we can assert TTL caching behavior."""
 
     def __init__(self) -> None:
@@ -99,7 +99,7 @@ def test_no_info_store_returns_empty_set():
 
 
 def test_gcs_error_does_not_propagate():
-    """A raising store (which `GcsObjectStore` shouldn't ever do, but a
+    """A raising store matching strict `DocumentObjectStore` behavior; a
     test or future implementation might) must not blow up the request
     path. The registry catches at its boundary by reading None and
     treating that as empty."""

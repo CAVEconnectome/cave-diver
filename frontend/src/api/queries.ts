@@ -77,16 +77,17 @@ export function usePlotSpecs() {
  * Note: examples are served separately by /api/v1/examples (Task 3.x);
  * they are NOT included in this response despite the legacy hook name.
  *
- * The YAML changes only with a deployment-config change, so cache aggressively
- * — same staleTime as the datastack list. Backend serves a fresh dump on
- * every request (cheap; no upstream calls).
+ * Deployment recipes are overlaid by a dataset-scoped GCS catalog. Match the
+ * backend's default five-minute SWR freshness window so an open SPA observes
+ * operator content updates without a deployment or manual reload.
  */
 export function useTours(ds: string | null) {
   return useQuery<ToursResponse>({
     queryKey: ["tours", ds],
     queryFn: () => apiFetch<ToursResponse>(`/api/v1/datastacks/${ds}/tours`),
     enabled: !!ds,
-    staleTime: 60 * 60 * 1000,
+    staleTime: 5 * 60 * 1000,
+    refetchInterval: 5 * 60 * 1000,
     retry: META_RETRY,
     retryDelay: META_RETRY_DELAY,
   });

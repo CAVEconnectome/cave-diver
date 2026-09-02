@@ -145,6 +145,7 @@ class CellUniverse:
     the cost was already paid. Callers reading positions get them as
     O(1) dict reads, same shape as the root_id lookup.
     """
+
     cell_to_root: dict[int, int | None]
     root_to_cell: dict[int, int | None]
     cell_to_pos: dict[int, tuple[float, float, float] | None] = field(
@@ -194,9 +195,14 @@ def _get_universe(
     # `cell_id_column` is part of the key so two datastacks pointing at
     # the same view but indexing different columns stay isolated.
     from .cache_accessors import cell_id_universe_cache_key
+
     app_cache = _app_universe_cache()
     app_key = cell_id_universe_cache_key(
-        datastack, mat_version, view, kind, cell_id_column,
+        datastack,
+        mat_version,
+        view,
+        kind,
+        cell_id_column,
     )
 
     if app_cache is not None:
@@ -230,7 +236,9 @@ def _get_universe(
     cell_to_root: dict[int, int | None] = {}
     root_counts: dict[int, int] = {}
     if not df.empty:
-        for cid, rid in zip(df[cell_id_column].astype("int64"), df["pt_root_id"].astype("int64")):
+        for cid, rid in zip(
+            df[cell_id_column].astype("int64"), df["pt_root_id"].astype("int64")
+        ):
             cid_i = int(cid)
             rid_i = int(rid)
             cell_to_root[cid_i] = rid_i if rid_i != 0 else None
@@ -242,7 +250,9 @@ def _get_universe(
     # collision explicitly rather than getting one arbitrary cell_id.
     root_to_cell: dict[int, int | None] = {}
     if not df.empty:
-        for cid, rid in zip(df[cell_id_column].astype("int64"), df["pt_root_id"].astype("int64")):
+        for cid, rid in zip(
+            df[cell_id_column].astype("int64"), df["pt_root_id"].astype("int64")
+        ):
             rid_i = int(rid)
             if rid_i == 0:
                 continue
@@ -303,13 +313,54 @@ def _app_universe_cache():
     return current_app.extensions.get("dcv_cell_id_universe_cache")
 
 
+def _cached_universe_for_reverse_lookup(
+    *, cfg, datastack: str, mat_version: int
+) -> CellUniverse | None:
+    """Read an already-cached materialized universe without fetching CAVE.
+
+    The key must exactly match :func:`_get_universe` and the shared cache-key
+    builder. The previous reverse path used only ``(datastack, mat_version)``;
+    no universe has ever been stored under that truncated key, so the
+    documented reverse fast path could never hit.
+    """
+    resolved = cfg.cell_id_lookup_resource()
+    if resolved is None:
+        return None
+    view, lookup_kind, cell_id_column = resolved
+
+    from .cache_accessors import cell_id_universe_cache_key
+
+    app_cache = _app_universe_cache()
+    if app_cache is not None:
+        key = cell_id_universe_cache_key(
+            datastack,
+            int(mat_version),
+            view,
+            lookup_kind,
+            cell_id_column,
+        )
+        hit = app_cache.get(key)
+        return hit[0] if hit is not None else None
+
+    fallback_key = (
+        datastack,
+        int(mat_version),
+        view,
+        lookup_kind,
+        cell_id_column,
+        "v3",
+    )
+    with _lock:
+        return _universe_mat.get(fallback_key)
+
+
 _SENTINEL = object()
 
 
 def cell_ids_to_root_ids(
     *,
     client,
-    cfg,                          # DatastackConfig
+    cfg,  # DatastackConfig
     mat_version: int | str | None,
     datastack: str,
     cell_ids: Iterable[int],
@@ -465,9 +516,6 @@ def root_ids_to_cell_ids(
     because of this; even unmapped (None) results are cached to skip
     re-querying for orphan root ids.
     """
-    main = cfg.root_id_lookup_main_table  # RootIdLookupTable | None
-    if main is None:
-        raise ValueError("This datastack has no root_id_lookup_main_table configured.")
     root_ids = [int(x) for x in root_ids if int(x) != 0]
     if not root_ids:
         return {}
@@ -490,8 +538,11 @@ def root_ids_to_cell_ids(
     # query is usually narrower and faster for a small set of root_ids).
     live = is_live(mat_version)
     if misses and not live and mat_version is not None:
-        with _lock:
-            universe = _universe_mat.get((datastack, int(mat_version)))
+        universe = _cached_universe_for_reverse_lookup(
+            cfg=cfg,
+            datastack=datastack,
+            mat_version=int(mat_version),
+        )
         if universe is not None:
             still_missing: list[int] = []
             for rid in misses:
@@ -508,6 +559,10 @@ def root_ids_to_cell_ids(
 
     if not misses:
         return out
+
+    main = cfg.root_id_lookup_main_table  # RootIdLookupTable | None
+    if main is None:
+        raise ValueError("This datastack has no root_id_lookup_main_table configured.")
 
     # Pass 3: main_table + alt_tables (CAVE call).
     fresh: dict[int, int | None] = {rid: None for rid in misses}
@@ -542,10 +597,12 @@ def root_ids_to_cell_ids(
             continue
         if df.empty:
             continue
-        df = df.rename(columns={
-            alt.pt_root_column: "pt_root_id",
-            alt.cell_id_column: "id",
-        })
+        df = df.rename(
+            columns={
+                alt.pt_root_column: "pt_root_id",
+                alt.cell_id_column: "id",
+            }
+        )
         if "pt_root_id" not in df.columns or "id" not in df.columns:
             continue
         df = df.drop_duplicates(subset="pt_root_id", keep=False)

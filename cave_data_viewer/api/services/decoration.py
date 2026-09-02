@@ -48,6 +48,7 @@ def _decoration_query_factory(client, name: str, mat_version, **filters):
         mgr = client.materialize.tables
     return mgr[name](**filters)
 
+
 import datetime as _dt
 import logging
 
@@ -63,11 +64,12 @@ class DecorationService:
     """Holds the SWR caches, ticket store, and worker pool for one Flask app."""
 
     def __init__(self, app):
-        from .swr import LayeredSwrCache  # local import: avoid cycles at module-load time
+        from .swr import (
+            LayeredSwrCache,
+        )  # local import: avoid cycles at module-load time
         from .revalidation import RevalidationExecutor
         from .warmup import PeriodicWarmer
         from .cache_lifecycle import retention_class_for
-        from .object_store import build_l2_stores
 
         self._app = app
         # Two distinct executors:
@@ -85,7 +87,11 @@ class DecorationService:
             app, max_workers=app.config["DECORATION_REVALIDATION_WORKERS"]
         )
         l2_writer = app.extensions.get("dcv_l2_writer")
-        l2 = build_l2_stores(app)  # {} when GCS_CACHE_BUCKET is unset
+        if "dcv_l2_stores" not in app.extensions:
+            raise RuntimeError(
+                "dcv_l2_stores must be initialized before DecorationService"
+            )
+        l2 = app.extensions["dcv_l2_stores"]  # {} when bucket is unset
 
         # Retention resolver — consulted on every L2 read/write to pick
         # `default` vs `longlived`. Decoration cache keys are tuples
@@ -185,18 +191,26 @@ class DecorationService:
         live = is_live(mat_version)
         if kind == "num_soma":
             value = _fetch_num_soma_table(
-                client, table, mat_version,
+                client,
+                table,
+                mat_version,
                 soma_root_id_column=soma_root_id_column,
-                stages=stages, timestamp=timestamp,
+                stages=stages,
+                timestamp=timestamp,
             )
         else:
             value = _fetch_decoration_table(
-                client, table, mat_version,
-                stages=stages, timestamp=timestamp,
+                client,
+                table,
+                mat_version,
+                stages=stages,
+                timestamp=timestamp,
             )
         # The accessor's key builder applies cache_datastack() so every
         # writer lands on the same key the request-path readers consult.
-        self.cache_for(kind, live).set(decoration_cache_key(ds, mat_version, table), value)
+        self.cache_for(kind, live).set(
+            decoration_cache_key(ds, mat_version, table), value
+        )
         # The soma fetch is also the canonical (root_id, cell_id) source —
         # back-populate the cell-id caches. Materialized mode only: a
         # concrete integer version pins stable cell_ids; live ids drift.
@@ -206,11 +220,16 @@ class DecorationService:
 
     # --- Tickets --------------------------------------------------------------
 
-    def mint_ticket(self, *, ds: str, mat_version: int | str | None,
-                    soma_table: str | None,
-                    served: dict[int, dict],
-                    stale_soma: bool,
-                    stale_tables: list[str]) -> str:
+    def mint_ticket(
+        self,
+        *,
+        ds: str,
+        mat_version: int | str | None,
+        soma_table: str | None,
+        served: dict[int, dict],
+        stale_soma: bool,
+        stale_tables: list[str],
+    ) -> str:
         ticket_id = uuid.uuid4().hex
         self.tickets[ticket_id] = {
             "ds": ds,
@@ -350,7 +369,7 @@ def _register_warmup_jobs(app, service: "DecorationService") -> None:
             data = yaml.safe_load(yaml_path.read_text()) or {}
         except Exception:
             continue
-        warmup = (data.get("decoration_warmup") or {})
+        warmup = data.get("decoration_warmup") or {}
         if not warmup or not warmup.get("enabled"):
             continue
         interval = float(warmup.get("interval_seconds") or 3600.0)
@@ -359,9 +378,7 @@ def _register_warmup_jobs(app, service: "DecorationService") -> None:
         # field that pre-dated the cell_type / table cache merger. Reading
         # both keeps existing YAMLs valid; new YAMLs should use `tables`.
         tables_to_warm = list(
-            warmup.get("tables")
-            or warmup.get("cell_type_tables")
-            or []
+            warmup.get("tables") or warmup.get("cell_type_tables") or []
         )
         warm_soma = bool(warmup.get("warm_soma_table"))
         if not tables_to_warm and not warm_soma:
@@ -370,14 +387,18 @@ def _register_warmup_jobs(app, service: "DecorationService") -> None:
         def make_factory(ds: str):
             def cf():
                 return make_client_anonymous(
-                    ds, server_address, materialize_version=None,
+                    ds,
+                    server_address,
+                    materialize_version=None,
                     reason="warmup",
                 )
+
             return cf
 
         cf = make_factory(ds_name)
 
         for tbl in tables_to_warm:
+
             def _warm_table(_service=service, _cf=cf, _ds=ds_name, _table=tbl):
                 client = _cf()
                 latest = _latest_valid_version(client)
@@ -385,8 +406,11 @@ def _register_warmup_jobs(app, service: "DecorationService") -> None:
                     return
                 client.materialize.version = latest
                 _service.refresh_cache(
-                    kind="table", ds=_ds, mat_version=latest,
-                    table=_table, client=client,
+                    kind="table",
+                    ds=_ds,
+                    mat_version=latest,
+                    table=_table,
+                    client=client,
                 )
 
             service.warmer.register(
@@ -394,6 +418,7 @@ def _register_warmup_jobs(app, service: "DecorationService") -> None:
             )
 
         if warm_soma:
+
             def _warm_soma(_service=service, _cf=cf, _ds=ds_name):
                 client = _cf()
                 latest = _latest_valid_version(client)
@@ -407,8 +432,11 @@ def _register_warmup_jobs(app, service: "DecorationService") -> None:
                 # the soma fetch — every single-soma row is a (root_id,
                 # cell_id) pair, saving a round-trip against the lookup view.
                 _service.refresh_cache(
-                    kind="num_soma", ds=_ds, mat_version=latest,
-                    table=soma_table, client=client,
+                    kind="num_soma",
+                    ds=_ds,
+                    mat_version=latest,
+                    table=soma_table,
+                    client=client,
                 )
 
             service.warmer.register(
@@ -430,7 +458,9 @@ def get_decoration_service() -> DecorationService:
 
 
 def _fetch_decoration_table(
-    client, table: str, mat_version,
+    client,
+    table: str,
+    mat_version,
     *,
     stages: dict | None = None,
     timestamp=None,
@@ -454,7 +484,9 @@ def _fetch_decoration_table(
     """
     qf = _decoration_query_factory(client, table, mat_version)
     with timer(f"decoration_query[{table}]", stages=stages):
-        df = run_query(qf, live=is_live(mat_version), timestamp=timestamp, split_positions=True)
+        df = run_query(
+            qf, live=is_live(mat_version), timestamp=timestamp, split_positions=True
+        )
     return _decoration_df_to_lookup(df)
 
 
@@ -475,21 +507,34 @@ def _decoration_df_to_lookup(df) -> dict[int, dict]:
     """
     if df.empty:
         return {}
-    root_col = "pt_root_id" if "pt_root_id" in df.columns else next(
-        (c for c in df.columns if c.endswith("_root_id")), None
+    root_col = (
+        "pt_root_id"
+        if "pt_root_id" in df.columns
+        else next((c for c in df.columns if c.endswith("_root_id")), None)
     )
     if root_col is None:
         return {}
     skip_exact = {
-        root_col, "id", "created", "valid", "id_ref", "created_ref",
-        "valid_ref", "target_id", "deleted",
+        root_col,
+        "id",
+        "created",
+        "valid",
+        "id_ref",
+        "created_ref",
+        "valid_ref",
+        "target_id",
+        "deleted",
     }
     skip_suffixes = (
-        "_position_x", "_position_y", "_position_z",
-        "_supervoxel_id", "_root_id",
+        "_position_x",
+        "_position_y",
+        "_position_z",
+        "_supervoxel_id",
+        "_root_id",
     )
     keep_cols = [
-        c for c in df.columns
+        c
+        for c in df.columns
         if c not in skip_exact and not any(c.endswith(s) for s in skip_suffixes)
     ]
 
@@ -528,7 +573,9 @@ def _decoration_df_to_lookup(df) -> dict[int, dict]:
 
 
 def _fetch_decoration_table_filtered(
-    client, table: str, mat_version,
+    client,
+    table: str,
+    mat_version,
     root_ids: list[int],
     *,
     stages: dict | None = None,
@@ -548,16 +595,22 @@ def _fetch_decoration_table_filtered(
     """
     if not root_ids:
         return {}
-    qf = _decoration_query_factory(client, table, mat_version, pt_root_id=list(root_ids))
+    qf = _decoration_query_factory(
+        client, table, mat_version, pt_root_id=list(root_ids)
+    )
     with timer(f"decoration_query_filtered[{table}]", stages=stages):
-        df = run_query(qf, live=is_live(mat_version), timestamp=timestamp, split_positions=True)
+        df = run_query(
+            qf, live=is_live(mat_version), timestamp=timestamp, split_positions=True
+        )
     return _decoration_df_to_lookup(df)
 
 
 # -- Live-mode delta-driven helpers --------------------------------------------
 
 
-def _new_roots_since(client, snapshot_time: float, target_time: _dt.datetime) -> set[int]:
+def _new_roots_since(
+    client, snapshot_time: float, target_time: _dt.datetime
+) -> set[int]:
     """Roots created between `snapshot_time` (Unix seconds) and
     `target_time` (datetime). Result is cached on `flask.g` so multiple
     decoration tables in one request share a single chunkedgraph round-
@@ -585,7 +638,8 @@ def _new_roots_since(client, snapshot_time: float, target_time: _dt.datetime) ->
         except Exception as exc:
             logger.warning(
                 "get_delta_roots failed (%s: %s); falling back to bulk-snapshot semantics",
-                type(exc).__name__, exc,
+                type(exc).__name__,
+                exc,
             )
             delta = None
 
@@ -689,10 +743,15 @@ def _is_missing(v) -> bool:
         return False
 
 
-def _fetch_num_soma_table(client, soma_table: str, mat_version,
-                          soma_root_id_column: str = "pt_root_id",
-                          *, stages: dict | None = None,
-                          timestamp=None) -> dict[int, dict]:
+def _fetch_num_soma_table(
+    client,
+    soma_table: str,
+    mat_version,
+    soma_root_id_column: str = "pt_root_id",
+    *,
+    stages: dict | None = None,
+    timestamp=None,
+) -> dict[int, dict]:
     """Per-root-id soma decoration: `{num_soma, cell_id?, pt_position?}`.
 
     `cell_id` and `pt_position` are included only when a root id has exactly
@@ -737,7 +796,9 @@ def _soma_df_to_lookup(df, soma_root_id_column: str) -> dict[int, dict]:
         return {}
 
     counts = df.groupby(soma_root_id_column).size()
-    out: dict[int, dict] = {int(rid): {"num_soma": int(count)} for rid, count in counts.items()}
+    out: dict[int, dict] = {
+        int(rid): {"num_soma": int(count)} for rid, count in counts.items()
+    }
 
     # Subset to partners with exactly one row — these are the ones for
     # which we can attach an unambiguous cell_id and pt_position.
@@ -769,7 +830,9 @@ def _soma_df_to_lookup(df, soma_root_id_column: str) -> dict[int, dict]:
 
 
 def _fetch_num_soma_table_filtered(
-    client, soma_table: str, mat_version,
+    client,
+    soma_table: str,
+    mat_version,
     root_ids: list[int],
     soma_root_id_column: str = "pt_root_id",
     *,
@@ -781,7 +844,9 @@ def _fetch_num_soma_table_filtered(
     semantics for multi-nucleus partners."""
     if not root_ids:
         return {}
-    qf = _decoration_query_factory(client, soma_table, mat_version, **{soma_root_id_column: list(root_ids)})
+    qf = _decoration_query_factory(
+        client, soma_table, mat_version, **{soma_root_id_column: list(root_ids)}
+    )
     with timer(f"decoration_query_filtered[{soma_table}]", stages=stages):
         df = run_query(
             qf,
@@ -851,9 +916,10 @@ def _populate_cell_id_caches_from_soma(
 
 # -- Lookup with SWR semantics --------------------------------------------------
 
+
 def lookup_decorations(
     *,
-    client_factory,           # () -> CAVEclient (captures auth + datastack + mv)
+    client_factory,  # () -> CAVEclient (captures auth + datastack + mv)
     ds: str,
     mat_version: int | str | None,
     soma_table: str | None,
@@ -913,12 +979,21 @@ def lookup_decorations(
                 has_stale = True
                 stale_soma = True
 
-                def _refresh_soma(_service=service, _cf=client_factory,
-                                  _table=soma_table, _mv=mat_version,
-                                  _col=soma_root_id_column, _ds=ds):
+                def _refresh_soma(
+                    _service=service,
+                    _cf=client_factory,
+                    _table=soma_table,
+                    _mv=mat_version,
+                    _col=soma_root_id_column,
+                    _ds=ds,
+                ):
                     _service.refresh_cache(
-                        kind="num_soma", ds=_ds, mat_version=_mv,
-                        table=_table, client=_cf(), soma_root_id_column=_col,
+                        kind="num_soma",
+                        ds=_ds,
+                        mat_version=_mv,
+                        table=_table,
+                        client=_cf(),
+                        soma_root_id_column=_col,
                     )
 
                 service.executor.submit(("num_soma", soma_key), _refresh_soma)
@@ -930,7 +1005,7 @@ def lookup_decorations(
     # source — there's no longer a dedicated cell-type code path.
     table_lookups: dict[str, dict[int, dict] | None] = {}
     table_snapshot_times: dict[str, float] = {}
-    for tbl in (decoration_tables or []):
+    for tbl in decoration_tables or []:
         if not tbl or tbl == soma_table:
             # Skip empty / soma-table dupe (soma has its own dedicated path
             # because of the per-cell aggregation; everything else is generic).
@@ -948,11 +1023,19 @@ def lookup_decorations(
                 has_stale = True
                 stale_tables.append(tbl)
 
-                def _refresh_table(_service=service, _cf=client_factory,
-                                   _table=tbl, _mv=mat_version, _ds=ds):
+                def _refresh_table(
+                    _service=service,
+                    _cf=client_factory,
+                    _table=tbl,
+                    _mv=mat_version,
+                    _ds=ds,
+                ):
                     _service.refresh_cache(
-                        kind="table", ds=_ds, mat_version=_mv,
-                        table=_table, client=_cf(),
+                        kind="table",
+                        ds=_ds,
+                        mat_version=_mv,
+                        table=_table,
+                        client=_cf(),
                     )
 
                 service.executor.submit(("table", tkey), _refresh_table)
@@ -967,6 +1050,7 @@ def lookup_decorations(
         # their live_queries fall back to `now()` — which would break
         # the per-request consistency we're enforcing.
         from .request_context import capture_request_context
+
         ctx = capture_request_context()
         with ThreadPoolExecutor(max_workers=min(len(cold_jobs), 8)) as pool:
             futures: dict = {}
@@ -974,13 +1058,19 @@ def lookup_decorations(
                 # refresh_cache does the fetch + cache.set + (soma) cell-id
                 # back-population; the cold path just needs the returned
                 # value to populate the request's served records.
-                futures[pool.submit(
-                    service.refresh_cache,
-                    kind=kind, ds=ds, mat_version=mat_version, table=table,
-                    client=client_factory(),
-                    soma_root_id_column=soma_root_id_column,
-                    timestamp=ctx.timestamp, stages=ctx.stages,
-                )] = (kind, table)
+                futures[
+                    pool.submit(
+                        service.refresh_cache,
+                        kind=kind,
+                        ds=ds,
+                        mat_version=mat_version,
+                        table=table,
+                        client=client_factory(),
+                        soma_root_id_column=soma_root_id_column,
+                        timestamp=ctx.timestamp,
+                        stages=ctx.stages,
+                    )
+                ] = (kind, table)
             for fut, (kind, table) in futures.items():
                 result = fut.result()
                 if kind == "num_soma":
@@ -1003,21 +1093,32 @@ def lookup_decorations(
     # mat-mode purposes; live=False short-circuits below regardless).
     if live and root_ids:
         from .request_context import capture_request_context
+
         ctx = capture_request_context()
         if ctx.timestamp is not None:
             client_for_delta = client_factory()  # one client; reused across tables
 
-            if soma_lookup is not None and soma_snapshot_time is not None and soma_table:
+            if (
+                soma_lookup is not None
+                and soma_snapshot_time is not None
+                and soma_table
+            ):
                 soma_lookup = _apply_live_delta(
                     snapshot=soma_lookup,
                     snapshot_time=soma_snapshot_time,
                     partner_ids=root_ids,
                     target_time=ctx.timestamp,
                     client=client_for_delta,
-                    fetcher=lambda root_ids, *, timestamp, stages: _fetch_num_soma_table_filtered(
-                        client_for_delta, soma_table, mat_version, root_ids,
-                        soma_root_id_column=soma_root_id_column,
-                        stages=stages, timestamp=timestamp,
+                    fetcher=lambda root_ids, *, timestamp, stages: (
+                        _fetch_num_soma_table_filtered(
+                            client_for_delta,
+                            soma_table,
+                            mat_version,
+                            root_ids,
+                            soma_root_id_column=soma_root_id_column,
+                            stages=stages,
+                            timestamp=timestamp,
+                        )
                     ),
                     request_stages=ctx.stages,
                 )
@@ -1034,9 +1135,15 @@ def lookup_decorations(
                     partner_ids=root_ids,
                     target_time=ctx.timestamp,
                     client=client_for_delta,
-                    fetcher=lambda root_ids, *, timestamp, stages, _tbl=tbl: _fetch_decoration_table_filtered(
-                        client_for_delta, _tbl, mat_version, root_ids,
-                        stages=stages, timestamp=timestamp,
+                    fetcher=lambda root_ids, *, timestamp, stages, _tbl=tbl: (
+                        _fetch_decoration_table_filtered(
+                            client_for_delta,
+                            _tbl,
+                            mat_version,
+                            root_ids,
+                            stages=stages,
+                            timestamp=timestamp,
+                        )
                     ),
                     request_stages=ctx.stages,
                 )
@@ -1083,11 +1190,13 @@ def lookup_decorations(
         # if any served record has one so the column shows up in the table.
         if any("cell_id" in (rec or {}) for rec in served.values()):
             soma_cols.append("cell_id")
-        groups.append({
-            "name": soma_table or "soma",
-            "kind": "soma",
-            "columns": soma_cols,
-        })
+        groups.append(
+            {
+                "name": soma_table or "soma",
+                "kind": "soma",
+                "columns": soma_cols,
+            }
+        )
     for tbl, tbl_data in table_lookups.items():
         if not tbl_data:
             continue
@@ -1095,16 +1204,19 @@ def lookup_decorations(
         for rec in tbl_data.values():
             bare_cols.update(rec.keys())
         if bare_cols:
-            groups.append({
-                "name": tbl,
-                "kind": "table",
-                "columns": [f"{tbl}.{c}" for c in sorted(bare_cols)],
-            })
+            groups.append(
+                {
+                    "name": tbl,
+                    "kind": "table",
+                    "columns": [f"{tbl}.{c}" for c in sorted(bare_cols)],
+                }
+            )
 
     revalidation: dict[str, Any] | None = None
     if has_stale and served:
         ticket_id = service.mint_ticket(
-            ds=ds, mat_version=mat_version,
+            ds=ds,
+            mat_version=mat_version,
             soma_table=soma_table,
             served={str(k): v for k, v in served.items()},
             stale_soma=stale_soma,

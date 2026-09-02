@@ -22,7 +22,7 @@ Two modes:
 Output path: ``tests/fixtures/cache/v<N>/<kind>/sample.pkl``, where
 ``<N>`` is the current ``_CACHE_VERSIONS[kind]`` value.
 
-The fixture format matches what ``GcsObjectStore`` writes to L2: a
+The fixture format matches what ``CacheObjectStore`` writes to L2: a
 pickled ``(value, fetched_at)`` tuple, pickle protocol 5.
 """
 
@@ -270,7 +270,7 @@ REAL_CAPTURERS: dict[str, Callable[[str, int], Any]] = {
 
 def write_fixture(kind: str, value: Any) -> Path:
     """Pickle `(value, fetched_at)` and write under the kind's current
-    version directory. Mirrors `GcsObjectStore.set`'s wire format."""
+    version directory. Mirrors `CacheObjectStore.set`'s wire format."""
     from cave_data_viewer.api.services.object_store import _CACHE_VERSIONS
     version = _CACHE_VERSIONS[kind]
     target_dir = FIXTURE_ROOT / version / kind
