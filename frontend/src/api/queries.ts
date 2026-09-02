@@ -284,7 +284,7 @@ export function useConnectivity(args: ConnectivityArgs | null) {
 }
 
 interface DecorationPollResponse {
-  status: "ready" | "in_flight" | "expired";
+  status: "ready" | "in_flight" | "expired" | "unknown";
   retry_after?: number;
   // Delta values are partial partner records. `num_soma`/`cell_id` are the
   // statically-known keys; values also carry dynamic `<table>.<col>`
@@ -293,13 +293,27 @@ interface DecorationPollResponse {
   deltas?: Record<string, { num_soma?: number; cell_id?: string | null }>;
 }
 
+/** Backoff schedule, in seconds, for the decoration-revalidation poll. Its
+ *  length is the attempt cap: after the last entry the client stops polling
+ *  and leaves the bundle marked stale. A cap matters because every open tab
+ *  polls independently — an unbounded `in_flight` loop against a refresh that
+ *  will never land is a self-inflicted load generator. */
+const POLL_BACKOFF_SECONDS = [2, 3, 5, 8, 10, 10, 10, 10, 10, 10];
+
 /**
  * When the connectivity bundle response carries `decoration_revalidation`, the
  * server has served stale cell_type/num_soma values and queued a background
- * refresh. This effect schedules a single delayed poll, then on `ready` merges
- * the deltas into the cached bundle so any displayed cell_type / num_soma
- * column updates without a full refetch. Self-healing: a failed poll falls
- * through silently — the next /connectivity request will reflect the truth.
+ * refresh. This effect polls on the backoff schedule above, then on `ready`
+ * merges the deltas into the cached bundle so any displayed cell_type /
+ * num_soma column updates without a full refetch.
+ *
+ * Every terminal outcome other than `ready` clears the ticket and marks the
+ * bundle `decoration_status: "stale"` WITHOUT invalidating the query. The
+ * served decorations are stale-but-valid, and invalidating here would refetch
+ * the bundle, get handed another stale-and-ticketed response, and poll again —
+ * an amplification loop that grows with tab count. The next user-initiated
+ * fetch refreshes it. Self-healing either way: a failed poll falls through
+ * silently.
  */
 function useDecorationRevalidationPoll(
   bundle: ConnectivityBundle | undefined,
@@ -323,7 +337,18 @@ function useDecorationRevalidationPoll(
     let cancelled = false;
     let timer: number | null = null;
 
-    const tick = (delayMs: number) => {
+    // Give up on the refresh: drop the consumed ticket so nothing re-polls,
+    // and flag the bundle so the UI can show a "may be stale" hint. No
+    // invalidation — see the comment on this hook.
+    const giveUp = () => {
+      qc.setQueryData<ConnectivityBundle>(queryKeyRef.current, (prev) =>
+        prev
+          ? { ...prev, decoration_revalidation: null, decoration_status: "stale" }
+          : prev,
+      );
+    };
+
+    const tick = (attempt: number) => {
       timer = window.setTimeout(async () => {
         if (cancelled) return;
         try {
@@ -335,25 +360,27 @@ function useDecorationRevalidationPoll(
               prev ? mergeDecorationDeltas(prev, resp.deltas!) : prev,
             );
           } else if (resp.status === "in_flight") {
-            tick((resp.retry_after ?? 2) * 1000);
-          } else if (resp.status === "expired") {
-            // Ticket aged out before the background refresh landed. The cached
-            // bundle's decoration values are stale-of-unknown-age — readiness
-            // is `fetched_at >= minted_at`, not `freshness == "fresh"`. Clear
-            // the consumed ticket so we don't re-poll, then invalidate so the
-            // next render fetches a fresh bundle.
-            qc.setQueryData<ConnectivityBundle>(queryKey, (prev) =>
-              prev ? { ...prev, decoration_revalidation: null } : prev,
-            );
-            qc.invalidateQueries({ queryKey });
+            // `retry_after` is a server-side floor; the local schedule
+            // dominates so the cap stays enforceable.
+            const next = attempt + 1;
+            if (next >= POLL_BACKOFF_SECONDS.length) {
+              giveUp();
+            } else {
+              tick(next);
+            }
+          } else {
+            // `expired` — the refresh never landed within the ticket's
+            // deadline. `unknown` — this pod never minted the ticket, or it
+            // aged out of the store. Neither is retryable from here.
+            giveUp();
           }
         } catch {
           // Swallow: best-effort. Next /connectivity will reflect the latest.
         }
-      }, delayMs);
+      }, POLL_BACKOFF_SECONDS[attempt] * 1000);
     };
 
-    tick(3000); // first poll after 3s — gives the background revalidation time to land
+    tick(0);
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
@@ -377,6 +404,7 @@ function mergeDecorationDeltas(
     partners_in: apply(bundle.partners_in),
     partners_out: apply(bundle.partners_out),
     decoration_revalidation: null, // ticket consumed; clear so we don't re-poll
+    decoration_status: "fresh" as const,
   };
 }
 

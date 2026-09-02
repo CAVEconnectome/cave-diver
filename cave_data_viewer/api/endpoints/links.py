@@ -1,8 +1,8 @@
 from flask import Blueprint, current_app, jsonify, request
 
-from ..auth import auth_required, current_token, is_dev_bypass
-from ..cave import request_client
+from ..auth import auth_required
 from ..errors import ApiError
+from ._helpers import raise_upstream_or_502, request_client_or_401
 from ..services import state as ngl
 from ..services.datastack_config import (
     aligned_volume_config_for,
@@ -43,16 +43,7 @@ def make_link(ds: str):
                        hint=f"available: {sorted(templates.keys())}")
 
     # Same hardened auth dispatch as /connectivity. No silent cave-secret fallback.
-    try:
-        client = request_client(
-            datastack_name=ds,
-            server_address=current_app.config["GLOBAL_SERVER_ADDRESS"],
-            auth_token=current_token(),
-            dev_bypass=is_dev_bypass(),
-            materialize_version=mat_version,
-        )
-    except ValueError as exc:
-        raise ApiError(401, "no_auth_token", str(exc)) from exc
+    client = request_client_or_401(ds, mat_version)
 
     cfg = load_datastack_config(ds)
     av_cfg = aligned_volume_config_for(ds, client)
@@ -74,8 +65,7 @@ def make_link(ds: str):
             spelunker_url=current_app.config["SPELUNKER_URL"],
         )
     except Exception as exc:
-        raise ApiError(502, "link_render_failed",
-                       f"Failed to render link: {type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(exc, "link_render_failed", "Failed to render link")
     return jsonify(result)
 
 
@@ -172,16 +162,7 @@ def make_segments_link(ds: str):
     except ValueError as exc:
         raise ApiError(422, "live_mode_disallowed", str(exc)) from exc
 
-    try:
-        client = request_client(
-            datastack_name=ds,
-            server_address=current_app.config["GLOBAL_SERVER_ADDRESS"],
-            auth_token=current_token(),
-            dev_bypass=is_dev_bypass(),
-            materialize_version=mat_version,
-        )
-    except ValueError as exc:
-        raise ApiError(401, "no_auth_token", str(exc)) from exc
+    client = request_client_or_401(ds, mat_version)
 
     try:
         viewer = ngl.new_viewer_state(client)
@@ -195,8 +176,7 @@ def make_segments_link(ds: str):
             client=client,
         )
     except Exception as exc:
-        raise ApiError(502, "link_render_failed",
-                       f"Failed to render link: {type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(exc, "link_render_failed", "Failed to render link")
     return jsonify({"url": url, "shortened": shortened})
 
 

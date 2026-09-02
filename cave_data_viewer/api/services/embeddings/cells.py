@@ -20,6 +20,20 @@ from .loader import SOURCE_DS_COLUMN
 from .manifest import FeatureTableSpec
 from .runtime import load_universe_frame
 
+# Lasso / selection-bag ceiling. Matches the caps on `/resolve_roots`
+# and the saved-recipe selection list — the SPA cannot hold more
+# hand-selected cells than this, so anything larger is a malformed or
+# hostile body rather than a real selection.
+_MAX_SELECTION_IDS = 10_000
+
+# Row ceiling. The previous default was 500k, i.e. "return the whole
+# universe", and every returned row is a dict that gets JSON-serialised
+# and held in browser memory. 50k rows is already past what the cell
+# table renders usefully; beyond it the client is the bottleneck, not
+# the query. `limit_hit` semantics are unchanged — the caller still
+# learns its result set was truncated.
+_MAX_CELLS_LIMIT = 50_000
+
 
 def compute_cells(
     *,
@@ -60,6 +74,13 @@ def compute_cells(
                 422, "invalid_cell_ids",
                 "cell_ids must be a JSON list of integer-compatible values",
             )
+        if len(sel_raw) > _MAX_SELECTION_IDS:
+            raise ApiError(
+                422, "too_many_ids",
+                f"At most {_MAX_SELECTION_IDS} cell_ids per request; "
+                f"got {len(sel_raw)}.",
+                hint="Narrow the selection before requesting rows.",
+            )
         try:
             sel_cell_ids = {int(c) for c in sel_raw if c is not None and c != ""}
         except (TypeError, ValueError) as exc:
@@ -81,11 +102,16 @@ def compute_cells(
             raise ApiError(422, "live_mode_disallowed", str(exc)) from exc
 
     try:
-        limit = int(body.get("limit", 500000))
+        limit = int(body.get("limit", _MAX_CELLS_LIMIT))
     except (TypeError, ValueError) as exc:
         raise ApiError(
             422, "invalid_limit", f"limit must be an integer: {exc}"
         ) from exc
+    # Clamped rather than rejected: an over-large `limit` is a request to
+    # see everything, and truncating with `limit_hit: true` answers that
+    # honestly. A 422 here would break the SPA's "show me the universe"
+    # path for no security benefit.
+    limit = max(0, min(limit, _MAX_CELLS_LIMIT))
 
     frame = load_universe_frame(
         ds=ds,

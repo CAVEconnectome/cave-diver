@@ -38,6 +38,21 @@ from ..services.embeddings import (
     source_for,
 )
 
+# Re-exported so endpoint modules have one import for the "a CAVE call
+# blew up" path. The implementation lives in `services/upstream.py`
+# because service-layer modules (`services/embeddings/resolve.py`) need
+# it too, and a service importing from `endpoints/` would invert the
+# layering — and cycle, since this module imports `services.embeddings`.
+from ..services.upstream import raise_upstream_or_502 as raise_upstream_or_502
+
+
+def _client_timeouts() -> dict[str, float]:
+    """Socket-timeout kwargs for `request_client`, read from app config."""
+    return {
+        "connect_timeout": float(current_app.config["CAVE_CONNECT_TIMEOUT_SECONDS"]),
+        "read_timeout": float(current_app.config["CAVE_READ_TIMEOUT_SECONDS"]),
+    }
+
 
 def request_client_or_401(ds: str, mat_version: int | str | None):
     """Per-request CAVEclient; raises ``ApiError(401)`` if no auth is
@@ -50,6 +65,7 @@ def request_client_or_401(ds: str, mat_version: int | str | None):
             auth_token=current_token(),
             dev_bypass=is_dev_bypass(),
             materialize_version=mat_version,
+            **_client_timeouts(),
         )
     except ValueError as exc:
         raise ApiError(401, "no_auth_token", str(exc)) from exc
@@ -118,6 +134,7 @@ def make_request_client_factory(ds: str, mat_version: int | str | None):
     token = current_token()
     bypass = is_dev_bypass()
     server_address = current_app.config["GLOBAL_SERVER_ADDRESS"]
+    timeouts = _client_timeouts()
 
     def factory():
         return request_client(
@@ -126,6 +143,7 @@ def make_request_client_factory(ds: str, mat_version: int | str | None):
             auth_token=token,
             dev_bypass=bypass,
             materialize_version=mat_version,
+            **timeouts,
         )
 
     return factory

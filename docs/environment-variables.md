@@ -19,9 +19,10 @@ docker run --rm -p 8000:8000 \
 For **production**, additionally set: `CDV_FEATURE_TABLES_BASE_URI`
 (GCS), `CDV_CONTENT_BASE_URI` (when dataset recipes are GCS-managed),
 `CDV_GCS_CACHE_BUCKET` (L2 cache), and the `PYTHONUNBUFFERED=1` runtime
-knob — already baked into the image. Mount a service-account cave-secret
-at `/app/.cloudvolume/secrets/cave-secret.json` only if a datastack YAML
-enables `decoration_warmup.enabled: true`.
+knob — already baked into the image. No CAVE credential is mounted: the
+service holds no identity of its own, and every CAVE query runs under the
+requesting user's token. The only credential a deployment needs is a GCS
+one (ADC / workload identity) for the L2 cache and catalogs.
 
 For **local development** (no Docker), additionally set:
 `CDV_DEV_AUTH_BYPASS=1` and `CDV_PORT=5001` (AirPlay squats on 5000).
@@ -55,17 +56,14 @@ plain-vanilla single-pod deployment.
 | `CDV_DEV_AUTH_BYPASS` | bool | `false` | Skip middle-auth-client checks on every endpoint. **Never** set this in a production deployment — it bypasses the entire user-auth boundary. Local dev only. Truthy values: `1`, `true`, `yes`, `on`. |
 | `GLOBAL_SERVER` | host or URL | unset | Standard middle-auth-client / CAVEclient discovery env var. The app reads it as a fallback for `CDV_GLOBAL_SERVER_ADDRESS` so middle-auth and CDV share one source of truth. |
 
-The background decoration warmer (`PeriodicWarmer`) and the
-`cdv-warm-cache` CLI authenticate via the cave-secret file at
-`~/.cloudvolume/secrets/cave-secret.json` (i.e. `/app/.cloudvolume/secrets/`
-inside the image). Mount a service-account CAVE credential at that path
-in any deployment where `decoration_warmup.enabled: true` is set or where
-`cdv-warm-cache` will run.
+No service-side CAVE credential exists. Every CAVE query is made with the
+requesting user's token, so a deployment mounts no cave-secret and the
+app never reads `~/.cloudvolume/secrets/cave-secret.json` — that
+CAVEclient fallback is gated to the dev-bypass path, with audit logging
+on every use. See `cave_data_viewer/api/cave.py` for the guarantee.
 
-The app never reads `~/.cloudvolume/secrets/cave-secret.json` from a
-request-handling path — that fallback is gated to the dev-bypass and
-warmer paths only, with audit logging on every use. See
-`cave_data_viewer/api/cave.py` for the guarantee.
+`cdv-warm-cache` writes only the long-lived-versions marker file and
+needs GCS ADC alone; it constructs no CAVE client either.
 
 ## Configuration directories
 
@@ -195,7 +193,6 @@ Host's `/host/config` mirrors the repo's `config/` layout:
 ```bash
 docker run --rm -p 8000:8000 \
   -v /host/config:/app/config \
-  -v /host/cave-secret:/app/.cloudvolume/secrets:ro \
   -e GLOBAL_SERVER=global.daf-apis.com \
   -e CDV_CORS_ORIGINS=https://cdv.example.com \
   -e CDV_FEATURE_TABLES_BASE_URI=gs://cdv-prod-feature-tables/ \
@@ -205,9 +202,9 @@ docker run --rm -p 8000:8000 \
 ```
 
 ADC for GCS auth comes from the service account attached to the pod
-(or `GOOGLE_APPLICATION_CREDENTIALS` for a keyfile). CAVE auth for the
-warmer comes from the mounted `cave-secret.json` (a service-account
-credential).
+(or `GOOGLE_APPLICATION_CREDENTIALS` for a keyfile). That is the only
+credential the deployment needs — CAVE auth is per-user, carried on the
+request, so nothing is mounted for it.
 
 ### K8s ConfigMap injection (overlaid on a base config mount)
 

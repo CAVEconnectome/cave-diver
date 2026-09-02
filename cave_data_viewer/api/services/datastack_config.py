@@ -243,65 +243,6 @@ class AlignedVolumeConfig(BaseModel):
     synapse: SynapseConfig = Field(default_factory=SynapseConfig)
 
 
-class SynapseWarmupSource(BaseModel):
-    """Where the warming script finds cells to warm.
-
-    Queries `table` (typically a proofreading-status table) with the
-    given `filters`, then collects the unique values of `root_id_column`
-    as the warm-set. Static config — describes *how* to find cells, not
-    *which* version to warm. The version is supplied at script
-    invocation time.
-    """
-
-    table: str
-    root_id_column: str = "pt_root_id"
-    filters: dict = Field(default_factory=dict)
-
-
-class SynapseWarmup(BaseModel):
-    """Per-datastack warming configuration. Read by `cdv-warm-cache`;
-    the running service ignores this block.
-
-    `max_cells` is the default cap if `--max-cells` isn't passed on the
-    CLI. `parallel_workers` is the default for `--workers`.
-    """
-
-    source: SynapseWarmupSource | None = None
-    max_cells: int = 2000
-    parallel_workers: int = 8
-
-
-class DecorationWarmup(BaseModel):
-    """Periodic warming for whole-table decoration caches.
-
-    Each registered job fetches `(datastack, latest_valid_mat_version, table)`
-    on a periodic schedule. The latest version is resolved at every fire (not
-    pinned at config time) so the cache rolls forward as new mat versions are
-    published. Live mode is never warmed.
-
-    `startup_delay_seconds` defers the first run after pod boot — set to a few
-    minutes in autoscaling deployments so a scale-up event doesn't thunder into
-    CAVE the moment new pods come up. Random jitter up to 60s is added on top.
-
-    `enabled` must be true to register any jobs from this config; off by default
-    so the dev server doesn't warm anything unless explicitly opted in.
-    """
-
-    enabled: bool = False
-    # `tables` is the canonical list of annotation tables the warmer
-    # should fetch and cache. Cell-type tables, status tables, anything
-    # — they all use the same in-process generic-decoration cache (per
-    # the cell_type / table cache merger).
-    tables: list[str] = Field(default_factory=list)
-    # Legacy field, retained for backward compatibility with existing
-    # YAMLs. The loader at `_register_warmup_jobs` reads `tables` first
-    # and falls back to this. New configs should use `tables`.
-    cell_type_tables: list[str] = Field(default_factory=list)
-    warm_soma_table: bool = False  # warms the datastack info's default soma_table
-    interval_seconds: float = 3600.0
-    startup_delay_seconds: float = 0.0
-
-
 class CellIdLookup(BaseModel):
     """Forward cell_id → root_id lookup target.
 
@@ -585,8 +526,6 @@ class DatastackConfig(BaseModel):
     # to inherit everything — the common case when a datastack uses the same
     # synapse table conventions as the rest of its aligned_volume.
     synapse: SynapseConfig | None = None
-    decoration_warmup: DecorationWarmup | None = None
-    synapse_warmup: SynapseWarmup | None = None
     # Whether to expose the "live" query mode to the SPA. CAVE always *can* serve
     # live queries against any datastack, but for public datasets users effectively
     # only have the released materializations — surfacing "live" is misleading and

@@ -620,6 +620,52 @@ def _median_partner_dist(
     )
 
 
+def _apply_partner_cap(
+    pin: pd.DataFrame | None,
+    pout: pd.DataFrame | None,
+    max_partners: int | None,
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None, dict[str, Any], int, int]:
+    """Truncate each direction to its top-`max_partners` by synapse count.
+
+    Applied BEFORE decoration enrichment, which is where the cost lives:
+    every partner id in these frames becomes a row to look up in each
+    decoration table and a record to merge dicts onto. A hub cell with
+    30k weak partners produced a multi-megabyte response of rows nobody
+    scrolls to — the tail is almost entirely 1-synapse partners.
+
+    `_aggregate_inner` already returns rows sorted by `num_syn`
+    descending, so the top-N is a `head()`. Both directions are capped
+    independently and the Both tab is derived from these same capped
+    frames, so it stays internally consistent.
+
+    Returns `(pin, pout, partner_cap_payload, total_in, total_out)`
+    where the totals are the PRE-cap partner counts — `summary`
+    continues to report the true number of partners, and `partner_cap`
+    says how much of it was actually shipped.
+    """
+    total_in = 0 if pin is None else int(pin.shape[0])
+    total_out = 0 if pout is None else int(pout.shape[0])
+    cap = int(max_partners) if max_partners else 0
+    if cap <= 0:
+        return pin, pout, {
+            "max_partners": None,
+            "truncated_in": False,
+            "truncated_out": False,
+        }, total_in, total_out
+
+    truncated_in = total_in > cap
+    truncated_out = total_out > cap
+    if truncated_in and pin is not None:
+        pin = pin.head(cap).reset_index(drop=True)
+    if truncated_out and pout is not None:
+        pout = pout.head(cap).reset_index(drop=True)
+    return pin, pout, {
+        "max_partners": cap,
+        "truncated_in": truncated_in,
+        "truncated_out": truncated_out,
+    }, total_in, total_out
+
+
 def connectivity_bundle(
     nq: NeuronQuery,
     *,
@@ -627,6 +673,7 @@ def connectivity_bundle(
     decoration_tables: list[str] | None = None,
     client_factory=None,
     spatial_provider=None,
+    max_partners: int | None = None,
 ) -> dict:
     include = set(include or ["partners_in", "partners_out", "summary"])
     # All root_id values cross the wire as JSON strings: int64 root ids overflow
@@ -688,6 +735,11 @@ def connectivity_bundle(
         else:
             pin = nq.partners_in() if need_in else None
             pout = nq.partners_out() if need_out else None
+
+    pin, pout, partner_cap, total_partners_in, total_partners_out = _apply_partner_cap(
+        pin, pout, max_partners
+    )
+    payload["partner_cap"] = partner_cap
 
     decoration_lookup: dict[int, dict] = {}
     decoration_groups: list[dict] = []
@@ -856,8 +908,11 @@ def connectivity_bundle(
     if "summary" in include:
         soma = nq.soma_summary()
         payload["summary"] = {
-            "num_partners_in": int(pin.shape[0]) if pin is not None else None,
-            "num_partners_out": int(pout.shape[0]) if pout is not None else None,
+            # Pre-cap totals: "how many partners does this cell have" is
+            # a property of the cell, not of how many rows we shipped.
+            # `partner_cap` above says whether the rows were truncated.
+            "num_partners_in": total_partners_in if pin is not None else None,
+            "num_partners_out": total_partners_out if pout is not None else None,
             "num_syn_in": int(nq._synapse_df("post").shape[0]),
             "num_syn_out": int(nq._synapse_df("pre").shape[0]),
             **soma,

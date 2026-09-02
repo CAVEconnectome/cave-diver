@@ -177,6 +177,14 @@ export interface ConnectivityBundle {
     pending_root_ids: string[];
     poll_url: string;
   } | null;
+  /** Set client-side by the decoration-revalidation poll, never by the
+   *  server. `"fresh"` — the queued refresh landed and its deltas are
+   *  merged in. `"stale"` — the poll gave up (attempt cap, `expired`, or
+   *  `unknown` ticket) and the displayed decoration values are
+   *  stale-of-unknown-age but otherwise valid. Absent until the poll
+   *  reaches a terminal state. Purely advisory: a subtle "may be stale"
+   *  indicator, not a reason to block rendering. */
+  decoration_status?: "stale" | "fresh";
   /** Set when the backend translated a stale root_id via
    *  `chunkedgraph.suggest_latest_root` because synapse queries on the
    *  original root returned empty. Both directions empty is a strong
@@ -198,6 +206,19 @@ export interface ConnectivityBundle {
    *  of `soma_depth` plumbs through here. Always present; an empty-
    *  shape object for null-provider datastacks. */
   spatial_meta: SpatialMeta;
+  /** Set when the backend capped the partner lists. `max_partners` is
+   *  the per-direction cap applied (partners are kept in descending
+   *  synapse-count order, so what survives is the top of each list) and
+   *  the two flags say which direction actually hit it. Absent when no
+   *  cap was configured or none was reached — the SPA treats absence as
+   *  "everything is here". Counting how many were dropped needs
+   *  `summary.num_partners_in` / `_out`, which are the pre-cap totals
+   *  when the backend can supply them and null otherwise. */
+  partner_cap?: {
+    max_partners: number;
+    truncated_in: boolean;
+    truncated_out: boolean;
+  };
   /** Per-cell summary visualizations emitted by the spatial provider.
    *  Empty list when the provider has no panels for this cell (e.g.
    *  cortex with no synapses, or a null provider). The SPA dispatches
@@ -258,6 +279,13 @@ export interface SynapseDepthProfileData {
 export interface LinkResponse {
   url: string;
   shortened: boolean;
+  /** Set when the backend had to down-sample the synapse annotations to
+   *  keep the Neuroglancer state under its size limit. The link still
+   *  works, but the synapse layer shows a sample rather than every
+   *  annotation — worth telling the user before they read a density off
+   *  it. `annotations_total` is the pre-sample count. */
+  annotations_truncated?: boolean;
+  annotations_total?: number;
 }
 
 /**

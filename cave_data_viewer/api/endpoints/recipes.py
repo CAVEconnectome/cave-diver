@@ -27,6 +27,7 @@ from ..auth import auth_required, current_user_id, is_dev_bypass
 from ..errors import ApiError
 from ..services import recipes as recipes_svc
 from ..services.blob_store import BlobStoreError
+from ..services.upstream import raise_upstream_or_502
 from ..services.datastack_config import list_configured_datastacks
 
 bp = Blueprint("recipes", __name__, url_prefix="/me/recipes")
@@ -173,9 +174,9 @@ def put(ds: str, recipe_id: str):
             "user-recipe storage is temporarily unavailable",
         ) from exc
     except Exception as exc:
-        raise ApiError(
-            500, "recipe_storage_failed", f"{type(exc).__name__}: {exc}"
-        ) from exc
+        raise_upstream_or_502(
+            exc, "recipe_storage_failed", "recipe storage request failed", status=500
+        )
 
     return _yaml_response(stored)
 
@@ -198,7 +199,7 @@ def delete(ds: str, recipe_id: str):
             "user-recipe storage is temporarily unavailable",
         ) from exc
     except Exception as exc:
-        raise ApiError(
-            500, "recipe_storage_failed", f"{type(exc).__name__}: {exc}"
-        ) from exc
+        raise_upstream_or_502(
+            exc, "recipe_storage_failed", "recipe storage request failed", status=500
+        )
     return jsonify({"ok": True})

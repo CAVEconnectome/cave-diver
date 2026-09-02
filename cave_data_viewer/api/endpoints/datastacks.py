@@ -5,7 +5,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import request_client_or_401
+from ._helpers import raise_upstream_or_502, request_client_or_401
 from ..services.cache_accessors import get_table_meta_cache
 from ..services.datastack_config import (
     cached_datastack_info,
@@ -78,7 +78,7 @@ def versions(ds: str):
     except ApiError:
         raise
     except Exception as exc:
-        raise ApiError(502, "cave_upstream", str(exc)) from exc
+        raise_upstream_or_502(exc, "cave_upstream", "CAVE request failed")
     out = []
     for entry in metadata:
         out.append(
@@ -165,7 +165,7 @@ def tables(ds: str):
     except ApiError:
         raise
     except Exception as exc:
-        raise ApiError(502, "cave_upstream", str(exc)) from exc
+        raise_upstream_or_502(exc, "cave_upstream", "CAVE request failed")
 
     # Live-mode substitution. CAVE doesn't surface a stable "live" table set
     # (views are unavailable; descriptions need a version); pinning the
@@ -191,7 +191,7 @@ def tables(ds: str):
     try:
         table_names = client.materialize.get_tables()
     except Exception as exc:
-        raise ApiError(502, "cave_upstream", str(exc)) from exc
+        raise_upstream_or_502(exc, "cave_upstream", "CAVE request failed")
 
     # Fetch table metadata in one batch call against the effective version.
     # Failures are non-fatal — the table list is more important than the
@@ -329,7 +329,7 @@ def table_values(ds: str, table: str):
     try:
         values = client.materialize.get_unique_string_values(table)
     except Exception as exc:
-        raise ApiError(502, "cave_upstream", str(exc)) from exc
+        raise_upstream_or_502(exc, "cave_upstream", "CAVE request failed")
     values = values or {}
     cache.set(cache_key, values)
     return jsonify({"table": table, "values": values})

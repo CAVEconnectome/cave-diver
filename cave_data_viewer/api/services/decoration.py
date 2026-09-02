@@ -7,9 +7,10 @@ reuse the same in-memory dict, and revalidation is one CAVE call regardless of
 how many root_ids the request touched.
 """
 
+import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from typing import Any, Literal
 
 import pandas as pd
@@ -59,6 +60,76 @@ logger = logging.getLogger("cdv.decoration")
 
 _TICKET_TTL_SECONDS = 5 * 60
 
+# How long a minted ticket is allowed to wait for its background refresh
+# before poll gives up and reports ``expired``. Deliberately shorter than
+# ``_TICKET_TTL_SECONDS`` so that "the refresh never landed" (``expired``)
+# stays distinguishable from "this pod never had / no longer has the
+# ticket" (``unknown``) — see :meth:`DecorationService.poll_ticket`.
+_TICKET_REFRESH_DEADLINE_SECONDS = 2 * 60
+
+# Upper bound on a single cold decoration fetch dispatched from the
+# request path. Deliberately a module constant rather than config: it is
+# a backstop against a wedged CAVE call holding a gthread worker forever,
+# not an operator-tunable latency budget.
+_COLD_FETCH_TIMEOUT_SECONDS = 300.0
+
+
+def _l1_meta(cache, key) -> tuple[Any, float] | None:
+    """`get_with_meta` restricted to the in-process (L1) layer.
+
+    ``LayeredSwrCache.get_with_meta`` falls through to GCS on an L1 miss.
+    The poll endpoint is called on a timer by every open tab, so a
+    fall-through there turns each poll into a synchronous GCS round-trip
+    after an L1 eviction — and an L2 read can only ever return the value
+    a *different* pod already wrote, which by construction is not the
+    refresh this ticket is waiting on. Poll therefore reads L1 only.
+
+    ``_l1`` is the composed :class:`SwrCache` on a layered cache; a plain
+    ``SwrCache`` is its own L1. (A public ``get_with_meta_l1`` on
+    ``_BaseLayeredCache`` would be tidier; ``swr.py`` is owned elsewhere.)
+    """
+    l1 = getattr(cache, "_l1", cache)
+    return l1.get_with_meta(key)
+
+
+def _row_digest(rec: dict[str, Any]) -> int:
+    """Cheap order-independent digest of one served decoration record.
+
+    Tickets keep this instead of the record itself — see
+    :meth:`DecorationService.mint_ticket`. ``repr`` normalizes values that
+    aren't hashable (lists, positions) at negligible cost for the handful
+    of small scalars a decoration record holds.
+    """
+    return hash(tuple(sorted((k, repr(v)) for k, v in rec.items())))
+
+
+def _poll_visible(
+    rec: dict[str, Any],
+    *,
+    soma_included: bool,
+    table_prefixes: tuple[str, ...],
+) -> dict[str, Any]:
+    """Project a served record down to the keys a poll can recompute.
+
+    Poll rebuilds `num_soma` / `cell_id` from the soma cache and
+    `<table>.<col>` from the caches of the tables that were stale. It
+    never revisits `pt_position` (internal scaffolding, stripped before
+    serialization) or columns from tables that were already fresh, so
+    those keys must be excluded from the digest — otherwise every row
+    would compare as changed on every poll.
+    """
+    out: dict[str, Any] = {}
+    if soma_included:
+        if "num_soma" in rec:
+            out["num_soma"] = rec["num_soma"]
+        if "cell_id" in rec:
+            out["cell_id"] = rec["cell_id"]
+    if table_prefixes:
+        for k, v in rec.items():
+            if k.startswith(table_prefixes):
+                out[k] = v
+    return out
+
 
 class DecorationService:
     """Holds the SWR caches, ticket store, and worker pool for one Flask app."""
@@ -68,7 +139,6 @@ class DecorationService:
             LayeredSwrCache,
         )  # local import: avoid cycles at module-load time
         from .revalidation import RevalidationExecutor
-        from .warmup import PeriodicWarmer
         from .cache_lifecycle import retention_class_for
 
         self._app = app
@@ -155,9 +225,13 @@ class DecorationService:
             maxsize=64,
             l2=None,
         )
-        # Tickets: short-lived per-request snapshots so the SPA's poll can compute deltas.
+        # Tickets: short-lived per-request digests so the SPA's poll can
+        # compute deltas. `TTLCache` is not thread-safe and this store is
+        # written from every gthread request worker and read from every
+        # poll, so all access goes through `_tickets_lock` — same shape as
+        # `_BaseCacheStorage` in `swr.py`.
         self.tickets: TTLCache = TTLCache(maxsize=4096, ttl=_TICKET_TTL_SECONDS)
-        self.warmer = PeriodicWarmer(app)
+        self._tickets_lock = threading.Lock()
 
     def cache_for(self, kind: Literal["num_soma", "table"], live: bool):
         if kind == "table":
@@ -178,8 +252,8 @@ class DecorationService:
     ) -> dict[int, dict]:
         """The single fetch -> cache.set -> cell-id-backfill path.
 
-        Shared by all three decoration-cache writers — the periodic
-        warmer, the request-path cold fetch, and background revalidation.
+        Shared by both decoration-cache writers — the request-path cold
+        fetch and background revalidation.
         Fetcher dispatch, cache-key construction (via
         :func:`decoration_cache_key`, which applies the alias) and the
         soma cell-id back-population all happen here, in exactly one
@@ -215,7 +289,7 @@ class DecorationService:
         # back-populate the cell-id caches. Materialized mode only: a
         # concrete integer version pins stable cell_ids; live ids drift.
         if kind == "num_soma" and not live:
-            _populate_cell_id_caches_from_soma(value, ds, int(mat_version))
+            _populate_cell_id_caches_from_soma(value, ds)
         return value
 
     # --- Tickets --------------------------------------------------------------
@@ -227,62 +301,129 @@ class DecorationService:
         mat_version: int | str | None,
         soma_table: str | None,
         served: dict[int, dict],
-        stale_soma: bool,
-        stale_tables: list[str],
+        soma_included: bool,
+        soma_served_at: float | None,
+        table_served_at: dict[str, float],
+        minted_at: float,
     ) -> str:
+        """Record what this request served, so a later poll can tell
+        whether the caches have moved on — and by how much.
+
+        **Readiness contract.** A source (the soma table, or one
+        decoration table) is *ready* when its cache entry's ``fetched_at``
+        is strictly newer than the ``fetched_at`` of the entry this
+        request actually served. That is the invariant this method
+        persists: ``soma_served_at`` / ``table_served_at`` are the
+        ``fetched_at`` values read out of the cache during the request,
+        recorded only for the sources that were stale (and therefore had
+        a background refresh queued).
+
+        This is deliberately *not* "``fetched_at >= minted_at``". Minting
+        happens at the end of a request that may have queued its
+        refreshes hundreds of milliseconds earlier, and
+        ``RevalidationExecutor.submit`` dedups against a refresh an
+        *earlier* request already started. Either way a refresh can land
+        before the ticket exists, which under a mint-time watermark
+        leaves ``fetched_at < minted_at`` forever and the ticket never
+        becomes ready. Comparing against what was served has no such
+        race: any write after our read is, by definition, the newer data
+        the poll is waiting for.
+
+        **Memory.** The ticket keeps a per-root digest of the served
+        record, never the record itself: 4096 live tickets × a full
+        partner map is megabytes per ticket. On poll a changed digest
+        emits the freshly-computed record for that root, which the SPA
+        merges exactly as it merged the old per-key diff.
+        """
         ticket_id = uuid.uuid4().hex
-        self.tickets[ticket_id] = {
+        # Digest only the keys a poll can recompute. `pt_position` and
+        # decorations from non-stale tables are served but never revisited,
+        # so including them would make every row look changed forever.
+        table_prefixes = tuple(f"{tbl}." for tbl in table_served_at)
+        rows: dict[int, int] = {}
+        for rid, rec in served.items():
+            rows[int(rid)] = _row_digest(
+                _poll_visible(rec, soma_included=soma_included,
+                              table_prefixes=table_prefixes)
+            )
+        ticket = {
             "ds": ds,
             "mat_version": mat_version,
             "soma_table": soma_table,
-            "served": served,
-            "minted_at": time.time(),
-            # Which cache sources were stale (background refresh queued) at
-            # mint time. `poll_ticket` waits only on these; soma/tables that
-            # were fresh hits or cold-fetched at request time are already
-            # final and must not gate readiness.
-            "stale_soma": stale_soma,
-            "stale_tables": list(stale_tables),
+            "soma_included": soma_included,
+            "rows": rows,
+            "minted_at": minted_at,
+            # `fetched_at` of the entries actually served, for the stale
+            # sources only. Fresh hits and cold fetches are already final
+            # at request time and must not gate readiness.
+            "soma_served_at": soma_served_at,
+            "table_served_at": dict(table_served_at),
         }
+        with self._tickets_lock:
+            self.tickets[ticket_id] = ticket
         return ticket_id
 
     def poll_ticket(self, ticket_id: str) -> dict:
+        """Report whether the refreshes this ticket waits on have landed.
+
+        Statuses:
+
+        - ``ready`` — every stale source now has a cache entry newer than
+          the one served; ``deltas`` carries the corrected records.
+        - ``in_flight`` — at least one refresh hasn't landed yet.
+        - ``expired`` — the ticket exists but its refreshes did not land
+          within ``_TICKET_REFRESH_DEADLINE_SECONDS``. The served data is
+          stale-but-valid; the client should stop polling.
+        - ``unknown`` — no such ticket on this pod. Either the poll was
+          routed to a pod that never minted it, or the ticket aged out of
+          the store entirely. Same client action as ``expired``, but a
+          distinct cause: it says nothing about whether a refresh landed.
+
+        Reads are L1-only (see :func:`_l1_meta`) — a poll must never turn
+        into a synchronous GCS round-trip.
+        """
         from .cache_accessors import decoration_cache_key
 
-        ticket = self.tickets.get(ticket_id)
+        with self._tickets_lock:
+            ticket = self.tickets.get(ticket_id)
         if ticket is None:
-            return {"status": "expired"}
+            return {"status": "unknown"}
         live = is_live(ticket["mat_version"])
         soma_table = ticket["soma_table"]
         ds = ticket["ds"]
         mv = ticket["mat_version"]
-        minted_at = ticket["minted_at"]
-        stale_soma = ticket.get("stale_soma", False)
-        stale_tables = ticket.get("stale_tables", [])
+        soma_served_at = ticket.get("soma_served_at")
+        table_served_at: dict[str, float] = ticket.get("table_served_at") or {}
+        expired = (
+            time.time() - ticket["minted_at"] > _TICKET_REFRESH_DEADLINE_SECONDS
+        )
 
-        # Readiness = "every cache that was STALE at mint time has been
-        # refreshed since" — i.e. `fetched_at >= minted_at`. This is a
-        # timestamp comparison, NOT a fresh/stale check: a refreshed value
-        # can immediately re-stale under soft TTL, which would never let the
-        # ticket become ready. Caches that were fresh hits or cold-fetched
-        # at request time are already final, so poll never waits on them.
+        def _waiting() -> dict:
+            return (
+                {"status": "expired"}
+                if expired
+                else {"status": "in_flight", "retry_after": 2}
+            )
+
+        # Readiness is a timestamp comparison against what we served, NOT a
+        # fresh/stale check: a refreshed value can immediately re-stale
+        # under soft TTL, which would never let the ticket become ready.
         #
         # `decoration_cache_key` applies the cache-namespace alias so
         # readers here match the writes performed by
         # `refresh_cache` / `lookup_decorations`.
-
         soma_lookup = None
         if soma_table:
             soma_cache = self.cache_for("num_soma", live)
-            meta = soma_cache.get_with_meta(decoration_cache_key(ds, mv, soma_table))
+            meta = _l1_meta(soma_cache, decoration_cache_key(ds, mv, soma_table))
             if meta is None:
                 # Entry evicted (hard TTL) before its refresh landed — only
                 # blocks readiness if soma was the thing being refreshed.
-                if stale_soma:
-                    return {"status": "in_flight", "retry_after": 2}
+                if soma_served_at is not None:
+                    return _waiting()
             else:
-                if stale_soma and meta[1] < minted_at:
-                    return {"status": "in_flight", "retry_after": 2}
+                if soma_served_at is not None and meta[1] <= soma_served_at:
+                    return _waiting()
                 soma_lookup = meta[0]
 
         # Every decoration table that was stale needs its background refresh
@@ -292,17 +433,22 @@ class DecorationService:
         # (or `in_flight` forever when a soma table was also present), and
         # the stale annotation values were never corrected.
         table_lookups: dict[str, dict[int, dict]] = {}
-        if stale_tables:
-            table_cache = self.cache_for("table", live)
-            for tbl in stale_tables:
-                meta = table_cache.get_with_meta(decoration_cache_key(ds, mv, tbl))
-                if meta is None or meta[1] < minted_at:
-                    return {"status": "in_flight", "retry_after": 2}
-                table_lookups[tbl] = meta[0]
+        table_cache = self.cache_for("table", live)
+        for tbl, served_at in table_served_at.items():
+            meta = _l1_meta(table_cache, decoration_cache_key(ds, mv, tbl))
+            if meta is None or meta[1] <= served_at:
+                return _waiting()
+            table_lookups[tbl] = meta[0]
+
+        # The digests stored at mint time cover exactly this projection. If
+        # the soma entry vanished between mint and poll the projections no
+        # longer line up, so fall back to emitting every recomputed record
+        # rather than silently comparing different key sets.
+        comparable = (soma_lookup is not None) == bool(ticket.get("soma_included"))
+        rows: dict[int, int] = ticket["rows"]
 
         deltas: dict[int, dict[str, Any]] = {}
-        for rid_str, served in ticket["served"].items():
-            rid = int(rid_str)
+        for rid, served_digest in rows.items():
             current: dict[str, Any] = {}
             if soma_lookup is not None:
                 soma_rec = soma_lookup.get(rid) or {}
@@ -312,136 +458,24 @@ class DecorationService:
             for tbl, tbl_data in table_lookups.items():
                 for k, v in (tbl_data.get(rid) or {}).items():
                     current[f"{tbl}.{k}"] = v
-            # Only changed/added keys are reported — the delta wire format
-            # has no "removed key" channel, so a decoration value that
-            # disappeared on refresh is not reconciled (pre-existing limit).
-            diff = {k: v for k, v in current.items() if served.get(k) != v}
-            if diff:
-                deltas[rid] = diff
+            if not current:
+                continue
+            # A record whose digest is unchanged needs no wire traffic.
+            # Changed records ship whole; the SPA spreads them over the row,
+            # so the merged result matches the old per-key diff exactly.
+            # There is still no "removed key" channel — a decoration value
+            # that disappeared on refresh is not reconciled (pre-existing).
+            if comparable and _row_digest(current) == served_digest:
+                continue
+            deltas[rid] = current
         return {"status": "ready", "deltas": deltas}
 
 
 def init_decoration_service(app) -> DecorationService:
     service = DecorationService(app)
     app.extensions["dcv_decoration"] = service
-    _register_warmup_jobs(app, service)
-    service.warmer.start()
     return service
 
-
-def _latest_valid_version(client) -> int | None:
-    metadata = client.materialize.get_versions_metadata()
-    valid = [int(m["version"]) for m in metadata if m.get("valid", True)]
-    return max(valid) if valid else None
-
-
-def _register_warmup_jobs(app, service: "DecorationService") -> None:
-    """Walk the configured datastacks directory; for each datastack with an
-    enabled `decoration_warmup` block, register periodic refresh jobs. Each
-    job re-resolves the latest valid materialized version at every fire and
-    keys the cache by that version, so the warm cache rolls forward when new
-    versions land upstream.
-
-    Warmup is one of two sanctioned anonymous-auth code paths (the other is
-    dev bypass). It uses `make_client_anonymous()` so audit trails record
-    every fire; the underlying token comes from the mounted
-    `~/.cloudvolume/secrets/cave-secret.json` (a service-account credential
-    in deployments).
-    """
-    from pathlib import Path
-
-    import yaml
-
-    from ..cave import make_client_anonymous
-
-    config_dir = app.config.get("DATASTACK_CONFIG_DIR")
-    if not config_dir:
-        return
-    config_path = Path(config_dir)
-    if not config_path.is_dir():
-        return
-
-    server_address = app.config["GLOBAL_SERVER_ADDRESS"]
-
-    for yaml_path in sorted(config_path.glob("*.yaml")):
-        ds_name = yaml_path.stem
-        try:
-            data = yaml.safe_load(yaml_path.read_text()) or {}
-        except Exception:
-            continue
-        warmup = data.get("decoration_warmup") or {}
-        if not warmup or not warmup.get("enabled"):
-            continue
-        interval = float(warmup.get("interval_seconds") or 3600.0)
-        startup_delay = float(warmup.get("startup_delay_seconds") or 0.0)
-        # `tables` is the canonical name; `cell_type_tables` is the legacy
-        # field that pre-dated the cell_type / table cache merger. Reading
-        # both keeps existing YAMLs valid; new YAMLs should use `tables`.
-        tables_to_warm = list(
-            warmup.get("tables") or warmup.get("cell_type_tables") or []
-        )
-        warm_soma = bool(warmup.get("warm_soma_table"))
-        if not tables_to_warm and not warm_soma:
-            continue
-
-        def make_factory(ds: str):
-            def cf():
-                return make_client_anonymous(
-                    ds,
-                    server_address,
-                    materialize_version=None,
-                    reason="warmup",
-                )
-
-            return cf
-
-        cf = make_factory(ds_name)
-
-        for tbl in tables_to_warm:
-
-            def _warm_table(_service=service, _cf=cf, _ds=ds_name, _table=tbl):
-                client = _cf()
-                latest = _latest_valid_version(client)
-                if latest is None:
-                    return
-                client.materialize.version = latest
-                _service.refresh_cache(
-                    kind="table",
-                    ds=_ds,
-                    mat_version=latest,
-                    table=_table,
-                    client=client,
-                )
-
-            service.warmer.register(
-                f"{ds_name}/table/{tbl}", _warm_table, interval, startup_delay
-            )
-
-        if warm_soma:
-
-            def _warm_soma(_service=service, _cf=cf, _ds=ds_name):
-                client = _cf()
-                latest = _latest_valid_version(client)
-                if latest is None:
-                    return
-                client.materialize.version = latest
-                soma_table = client.info.get_datastack_info().get("soma_table")
-                if not soma_table:
-                    return
-                # refresh_cache also side-populates the cell-id caches from
-                # the soma fetch — every single-soma row is a (root_id,
-                # cell_id) pair, saving a round-trip against the lookup view.
-                _service.refresh_cache(
-                    kind="num_soma",
-                    ds=_ds,
-                    mat_version=latest,
-                    table=soma_table,
-                    client=client,
-                )
-
-            service.warmer.register(
-                f"{ds_name}/num_soma", _warm_soma, interval, startup_delay
-            )
 
 
 def get_decoration_service() -> DecorationService:
@@ -479,8 +513,9 @@ def _fetch_decoration_table(
     `timestamp` is the request's pinned consistency timestamp (live mode
     only). When set, the live_query underneath uses it so this fetch is
     consistent with synapse + soma queries in the same request. None for
-    materialized mode (timestamp irrelevant) and the warmup background
-    path (no per-request consistency contract — falls back to `now()`).
+    materialized mode (timestamp irrelevant) and for background
+    revalidation (no per-request consistency contract — falls back to
+    `now()`).
     """
     qf = _decoration_query_factory(client, table, mat_version)
     with timer(f"decoration_query[{table}]", stages=stages):
@@ -864,54 +899,33 @@ def _fetch_num_soma_table_filtered(
 def _populate_cell_id_caches_from_soma(
     soma_dict: dict[int, dict],
     datastack: str,
-    mat_version: int | None,
 ) -> None:
     """The soma fetch is also a canonical source of cell-id ↔ root-id pairs
     for the single-soma case (the only case where cell_id is meaningful).
 
-    Populates two caches in `services/cell_id.py`:
+    Populates ``_root_to_cell`` in `services/cell_id.py` (per-root, long
+    TTL): every single-soma row pins ``(ds, root_id) -> cell_id``;
+    multi-soma roots pin ``-> None`` so ambiguity is captured explicitly.
+    ``cell_ids_to_root_ids`` reads it on its reverse fast path.
 
-    - ``_root_to_cell`` (per-root, long TTL): every single-soma row pins
-      ``(ds, root_id) -> cell_id``; multi-soma roots pin ``-> None`` so
-      ambiguity is captured explicitly.
-    - The materialized universe entry ``_universe_mat[(ds, mv)]``: the
-      soma table is itself effectively a (cell_id, root_id) universe for
-      this mat_version, so populating the universe dict here means the
-      first ``cell_ids_to_root_ids`` call at the same mat_version skips
-      its lookup-view fetch. If the universe is already loaded
-      (someone hit the explorer first), merge into it; if not, build a
-      fresh one from the soma scan.
+    It deliberately does *not* seed the materialized cell-id universe.
+    That cache is keyed by the full lookup identity — ``(ds, mv, view,
+    kind, cell_id_column, "v3")`` — and readers prefer the per-app cache
+    over the module-level fallback entirely, so a soma-derived entry
+    under a shorter key was never reachable. Building the universe stays
+    the lookup view's job, where the key matches what readers ask for.
+
+    The pairs written here are mat-version-invariant by construction (a
+    root id is a frozen identifier), so no version is threaded in.
     """
-    from .cell_id import CellUniverse, _lock, _root_to_cell, _universe_mat
+    from .cell_id import _lock, _root_to_cell
 
     with _lock:
-        cell_to_root_updates: dict[int, int | None] = {}
-        root_to_cell_updates: dict[int, int | None] = {}
         for rid, rec in soma_dict.items():
             if "cell_id" in rec:
-                cid = int(rec["cell_id"])
-                _root_to_cell[(datastack, rid)] = cid
-                if mat_version is not None:
-                    cell_to_root_updates[cid] = rid
-                    root_to_cell_updates[rid] = cid
+                _root_to_cell[(datastack, rid)] = int(rec["cell_id"])
             else:
                 _root_to_cell[(datastack, rid)] = None
-
-        if mat_version is not None and cell_to_root_updates:
-            key = (datastack, int(mat_version))
-            existing = _universe_mat.get(key)
-            if existing is None:
-                _universe_mat[key] = CellUniverse(
-                    cell_to_root=cell_to_root_updates,
-                    root_to_cell=root_to_cell_updates,
-                )
-            else:
-                # Merge into the existing universe. The universe dicts
-                # are frozen dataclass fields but dict identity is what
-                # matters — mutate in place since this is the canonical
-                # write path for this (ds, mv).
-                existing.cell_to_root.update(cell_to_root_updates)
-                existing.root_to_cell.update(root_to_cell_updates)
 
 
 # -- Lookup with SWR semantics --------------------------------------------------
@@ -940,16 +954,31 @@ def lookup_decorations(
     Cell-type tables flow through `decoration_tables` like any other
     annotation source — they no longer get a dedicated cache slot or code
     path.
+
+    **Ticket readiness.** When anything was served stale, the returned
+    ticket records the `fetched_at` of each stale entry *as served*, and
+    a poll reports `ready` once that entry's `fetched_at` is strictly
+    newer. Recording the served timestamp (rather than a mint-time
+    watermark) is what makes the ticket immune to a refresh that lands
+    before minting — including one an earlier request started, which
+    `RevalidationExecutor.submit` dedups against. See
+    :meth:`DecorationService.mint_ticket`.
     """
     from .cache_accessors import decoration_cache_key
+
+    # Captured before any cache read or background submit. Used only for
+    # the ticket's `expired` deadline; readiness compares against the
+    # per-source served timestamps below.
+    minted_at = time.time()
 
     service = get_decoration_service()
     live = is_live(mat_version)
     has_stale = False
-    # Track *which* sources were stale so the poll ticket waits only on the
-    # caches that actually have a background refresh in flight.
-    stale_soma = False
-    stale_tables: list[str] = []
+    # Track *which* sources were stale, and the `fetched_at` we served for
+    # each, so the poll ticket waits only on the caches that actually have
+    # a background refresh in flight — and knows what "newer" means.
+    soma_served_at: float | None = None
+    table_served_at: dict[str, float] = {}
 
     # `soma_lookup[root_id] = {"num_soma": int, "cell_id"?: str}` — cell_id only
     # present when the root has a single row in the soma table.
@@ -977,7 +1006,7 @@ def lookup_decorations(
             soma_lookup, freshness, soma_snapshot_time = entry
             if freshness == "stale":
                 has_stale = True
-                stale_soma = True
+                soma_served_at = soma_snapshot_time
 
                 def _refresh_soma(
                     _service=service,
@@ -1021,7 +1050,7 @@ def lookup_decorations(
             table_lookups[tbl] = data
             if freshness == "stale":
                 has_stale = True
-                stale_tables.append(tbl)
+                table_served_at[tbl] = table_snapshot_times[tbl]
 
                 def _refresh_table(
                     _service=service,
@@ -1052,7 +1081,13 @@ def lookup_decorations(
         from .request_context import capture_request_context
 
         ctx = capture_request_context()
-        with ThreadPoolExecutor(max_workers=min(len(cold_jobs), 8)) as pool:
+        # Not a `with` block: the context manager's implicit
+        # `shutdown(wait=True)` would re-block on exactly the wedged call
+        # the per-future timeout exists to escape from. Abandon instead —
+        # the orphaned thread finishes or dies with the worker, and its
+        # `refresh_cache` still populates the cache if it ever returns.
+        pool = ThreadPoolExecutor(max_workers=min(len(cold_jobs), 8))
+        try:
             futures: dict = {}
             for kind, table in cold_jobs:
                 # refresh_cache does the fetch + cache.set + (soma) cell-id
@@ -1071,12 +1106,31 @@ def lookup_decorations(
                         stages=ctx.stages,
                     )
                 ] = (kind, table)
+            deadline = time.monotonic() + _COLD_FETCH_TIMEOUT_SECONDS
             for fut, (kind, table) in futures.items():
-                result = fut.result()
+                try:
+                    # One shared deadline across the fan-out: the jobs run
+                    # concurrently, so a per-future timeout would let N
+                    # tables stack N × the budget.
+                    result = fut.result(
+                        timeout=max(0.0, deadline - time.monotonic())
+                    )
+                except FutureTimeoutError:
+                    # Treat as a miss for this request rather than failing
+                    # the whole bundle: the other decorations are still
+                    # useful, and the next request re-tries the fetch.
+                    logger.warning(
+                        "decoration_cold_fetch_timeout ds=%s mv=%s kind=%s table=%s "
+                        "timeout=%ss",
+                        ds, mat_version, kind, table, _COLD_FETCH_TIMEOUT_SECONDS,
+                    )
+                    continue
                 if kind == "num_soma":
                     soma_lookup = result
                 else:
                     table_lookups[table] = result
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     # Live-mode delta fill-in. For warm-cache hits (where snapshot_time
     # is set), check the chunkedgraph delta between snapshot and the
@@ -1218,9 +1272,11 @@ def lookup_decorations(
             ds=ds,
             mat_version=mat_version,
             soma_table=soma_table,
-            served={str(k): v for k, v in served.items()},
-            stale_soma=stale_soma,
-            stale_tables=stale_tables,
+            served=served,
+            soma_included=soma_lookup is not None,
+            soma_served_at=soma_served_at,
+            table_served_at=table_served_at,
+            minted_at=minted_at,
         )
         revalidation = {
             "ticket_id": ticket_id,

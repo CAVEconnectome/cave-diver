@@ -99,10 +99,6 @@ def test_deployment_config_caches_are_isolated_per_flask_app(tmp_path: Path):
 def test_shutdown_drains_owned_resources_in_dependency_order():
     calls: list[tuple] = []
 
-    class Warmer:
-        def stop(self, *, wait, timeout):
-            calls.append(("warmer", wait, timeout))
-
     class Revalidator:
         def __init__(self, name):
             self.name = name
@@ -115,7 +111,6 @@ def test_shutdown_drains_owned_resources_in_dependency_order():
             calls.append(("writer", wait, cancel_futures))
 
     class Decoration:
-        warmer = Warmer()
         executor = Revalidator("decoration")
 
     class App:
@@ -129,8 +124,9 @@ def test_shutdown_drains_owned_resources_in_dependency_order():
     shutdown_app_resources(app, wait=True)
     shutdown_app_resources(app, wait=True)
 
+    # Revalidators first: a completed refresh may enqueue an L2 write as
+    # its last act, so the writer drains last.
     assert calls == [
-        ("warmer", True, None),
         ("catalog", True),
         ("decoration", True),
         ("writer", True, False),
@@ -140,24 +136,16 @@ def test_shutdown_drains_owned_resources_in_dependency_order():
 def test_shutdown_continues_after_one_resource_fails(caplog):
     calls: list[str] = []
 
-    class BrokenWarmer:
-        def stop(self, **_kwargs):
-            calls.append("warmer")
-            raise RuntimeError("stop failed")
-
-    class Revalidator:
-        def shutdown(self, *, wait):
-            calls.append(f"revalidator:{wait}")
+    class BrokenRevalidator:
+        def shutdown(self, **_kwargs):
+            calls.append("decoration")
+            raise RuntimeError("shutdown failed")
 
     class Writer:
         def shutdown(self, *, wait, cancel_futures):
             calls.append(f"writer:{wait}:{cancel_futures}")
 
-    decoration = type(
-        "Decoration",
-        (),
-        {"warmer": BrokenWarmer(), "executor": Revalidator()},
-    )()
+    decoration = type("Decoration", (), {"executor": BrokenRevalidator()})()
     app = type(
         "App",
         (),
@@ -171,5 +159,33 @@ def test_shutdown_continues_after_one_resource_fails(caplog):
 
     shutdown_app_resources(app, wait=False)
 
-    assert calls == ["warmer", "revalidator:False", "writer:False:True"]
-    assert "resource=warmer" in caplog.text
+    assert calls == ["decoration", "writer:False:True"]
+    assert "resource=decoration_revalidator" in caplog.text
+
+
+def test_l2_drain_is_bounded_and_cancels_a_wedged_writer():
+    """`shutdown(wait=True)` has no timeout, so a wedged GCS upload could
+    otherwise hold the worker-exit hook open past Gunicorn's graceful
+    window and turn a rolling restart into a stuck pod."""
+    import threading
+
+    from cave_data_viewer.api.services import lifecycle
+
+    released = threading.Event()
+    calls: list[dict] = []
+
+    class WedgedWriter:
+        def shutdown(self, *, wait, cancel_futures):
+            calls.append({"wait": wait, "cancel_futures": cancel_futures})
+            if wait:
+                released.wait(timeout=5)
+
+    app = type("App", (), {"extensions": {"dcv_l2_writer": WedgedWriter()}})()
+
+    with patch.object(lifecycle, "_L2_DRAIN_TIMEOUT_SECONDS", 0.05):
+        shutdown_app_resources(app, wait=True)
+
+    # Returned despite the blocking drain, and cancelled what was queued.
+    assert calls[0] == {"wait": True, "cancel_futures": False}
+    assert calls[-1] == {"wait": False, "cancel_futures": True}
+    released.set()

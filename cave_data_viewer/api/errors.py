@@ -1,8 +1,11 @@
+import logging
 from typing import Any
 
-from flask import Flask, jsonify
+from flask import Flask, has_request_context, jsonify, request
 from pydantic import BaseModel
 from werkzeug.exceptions import HTTPException
+
+logger = logging.getLogger("cdv.errors")
 
 
 class ApiError(Exception):
@@ -38,5 +41,55 @@ def register_error_handlers(app: Flask) -> None:
 
     @app.errorhandler(Exception)
     def _handle_unhandled(err: Exception):
-        body = ApiErrorBody(code="internal_error", message=str(err) or "Internal Server Error")
+        """Last-resort handler.
+
+        Two things it must do that the previous one-liner didn't:
+
+        1. **Log.** Registering any ``Exception`` handler stops Flask
+           from calling ``log_exception``, so before this every 500 was
+           silently swallowed — no traceback anywhere.
+        2. **Not relay ``str(err)``.** Unhandled exception text routinely
+           carries internal hostnames, file paths and query fragments.
+           The client gets a request id instead; the same id is on the
+           logged traceback, so an operator can join the two.
+
+        Transport failures that reached here unclassified (a background
+        path that didn't wrap its CAVE/GCS call) are still recognised as
+        an outage and answered 503 rather than 500.
+        """
+        # Imported here rather than at module scope: `services.upstream`
+        # imports `ApiError` from this module.
+        from .services.upstream import (
+            classify_upstream_error,
+            dev_error_details,
+            new_request_id,
+        )
+
+        request_id = new_request_id()
+        logger.error(
+            "unhandled_exception request_id=%s method=%s path=%s",
+            request_id,
+            request.method if has_request_context() else "-",
+            request.path if has_request_context() else "-",
+            exc_info=err,
+        )
+        classified = classify_upstream_error(err)
+        if classified is not None:
+            details = dict(classified.details)
+            details["request_id"] = request_id
+            body = ApiErrorBody(
+                code=classified.code,
+                message=classified.message,
+                hint=classified.hint,
+                details=details,
+            )
+            return jsonify(body.model_dump()), classified.status
+
+        details = {"request_id": request_id}
+        details.update(dev_error_details(err))
+        body = ApiErrorBody(
+            code="internal_error",
+            message="Internal server error",
+            details=details,
+        )
         return jsonify(body.model_dump()), 500

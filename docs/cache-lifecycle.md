@@ -27,8 +27,8 @@ outside the automated path.
   same underlying data — set `cache_alias: <other_ds>` in per-datastack
   YAML.
 - **Manual cache invalidation** is `gsutil rm`. There is no app endpoint
-  for it. Most cases self-heal within an hour because the warmer
-  overwrites the same object names on every fire.
+  for it. Cases self-heal on the next request for the affected key: the
+  L1/L2 miss falls through to CAVE and rewrites the same object name.
 
 ## Where lifecycle is owned
 
@@ -36,11 +36,11 @@ outside the automated path.
 | --- | --- | --- |
 | Per-entry freshness (is this snapshot too old to serve?) | App | `fetched_at` check in `LayeredSwrCache._try_l2` and `NeuronQuery._try_synapse_l2` against `hard_ttl` (decorations) or `CACHE_QUERY_TTL_SECONDS` (synapse) |
 | Per-pod L1 eviction | App | `cachetools.TTLCache` and `cachetools.LRUCache`; in-process only |
-| Same-key overwrite (warmer rewrite) | App | `LayeredSwrCache.set` → fire-and-forget L2 write replaces the prior object at the same name |
+| Same-key overwrite (revalidation rewrite) | App | `LayeredSwrCache.set` → fire-and-forget L2 write replaces the prior object at the same name |
 | Storage hygiene (delete tombstones, bound bucket size) | **Deployment** | GCS bucket lifecycle rule |
 | Manual invalidation (drop a poisoned snapshot now) | **Operator** | `gsutil rm` against a specific object path |
 | Per-deployment isolation in a shared bucket | Deployment | `CDV_GCS_CACHE_PREFIX` |
-| Process shutdown | App + Gunicorn | The worker-exit hook stops the warmer and revalidation pools before draining the shared L2 writer; the pod termination grace exceeds Gunicorn's graceful timeout |
+| Process shutdown | App + Gunicorn | The worker-exit hook stops the revalidation pools before draining the shared L2 writer (bounded at 60s); the pod termination grace exceeds Gunicorn's graceful timeout |
 
 The deliberate split: GCS is good at "store these bytes cheaply and let me
 sweep them on a schedule." App code is good at "decide whether this byte
@@ -52,24 +52,30 @@ Every L2 entry is a single pickled `(value, fetched_at)` tuple at a
 deterministic path:
 
 ```
-<GCS_CACHE_PREFIX><retention_class>/<kind>/<key-component-1>/.../<final>.pkl
+<GCS_CACHE_PREFIX><retention_class>/<kind>/<version>/<key-component-1>/.../<final>.pkl
 ```
 
 `retention_class` is `default` (2-day sweep) or `longlived` (730-day
 sweep), chosen at write time based on whether the request's
 `mat_version` is named in the marker file (see *Retention classes*
-below).
+below). `<version>` is the per-kind pickle-format version from
+`_CACHE_VERSIONS` in `services/object_store.py` — bumping it routes new
+writes to a fresh subtree and lets the old one age out via the lifecycle
+rule. `<kind>` is one of `num_soma`, `table`, `synapse`,
+`spatial_features`, `unique_values`, `cell_id_universe`,
+`column_histograms`; there is no `cell_type` kind (cell-type tables are
+ordinary decoration tables and live under `table/`).
 
 Concrete examples (default `GCS_CACHE_PREFIX=cache/`):
 
 ```
-cache/default/cell_type/minnie65_public/1718/aibs_cell_info.pkl
-cache/default/num_soma/minnie65_public/1718/nucleus_neuron_svm.pkl
-cache/default/table/minnie65_public/1718/proofreading_status_and_strategy.pkl
-cache/default/synapse/<sha1-hex>.pkl
+cache/default/num_soma/v1/minnie65_public/1718/nucleus_neuron_svm.pkl
+cache/default/table/v1/minnie65_public/1718/aibs_cell_info.pkl
+cache/default/table/v1/minnie65_public/1718/proofreading_status_and_strategy.pkl
+cache/default/synapse/v1/<sha1-hex>.pkl
 
-cache/longlived/cell_type/minnie65_public/1764/aibs_cell_info.pkl
-cache/longlived/synapse/<sha1-hex>.pkl
+cache/longlived/table/v1/minnie65_public/1764/aibs_cell_info.pkl
+cache/longlived/synapse/v1/<sha1-hex>.pkl
 
 cache/info/minnie65_public-longlived-versions.json   ← marker file (NOT swept)
 ```
@@ -91,7 +97,7 @@ Tuple key components are URL-encoded so a partner table named e.g.
 > use an existing bucket. Existing buckets keep externally managed lifecycle
 > rules. The commands here are the manual/reference path.
 >
-> **Local development:** use `scripts/setup_local_cache_bucket.sh`
+> **Local development:** use `scripts/dev/setup_local_cache_bucket.sh`
 > (see *Local development* below). It runs the same `gcloud` calls
 > documented here, idempotently, with a per-developer prefix and a
 > short retention.
@@ -158,7 +164,7 @@ classes track CAVE's two materialization-version regimes:
 
 For non-working bases, an operator can pick different ages via the
 `--default-age-days` / `--longlived-age-days` flags on
-`scripts/setup_local_cache_bucket.sh`. Rule of thumb: each class's age
+`scripts/dev/setup_local_cache_bucket.sh`. Rule of thumb: each class's age
 should exceed the largest `hard_ttl` for caches in that class plus
 some margin. Default 2 days is overkill for a 24-h decoration `hard_ttl`,
 which is intentional — gives operators a one-day grace window to
@@ -262,13 +268,13 @@ CDV_GCS_CACHE_PREFIX=cdv-staging/cache/   # staging
 
 ### Local development
 
-Use `scripts/setup_local_cache_bucket.sh` to bootstrap a personal-scope
+Use `scripts/dev/setup_local_cache_bucket.sh` to bootstrap a personal-scope
 bucket. The script is idempotent (safe to re-run), creates the bucket
 if needed, applies a short-retention lifecycle rule, and prints the
 env-var snippet to copy into your shell.
 
 ```bash
-scripts/setup_local_cache_bucket.sh \
+scripts/dev/setup_local_cache_bucket.sh \
   --project my-gcp-project \
   --bucket  my-bucket \
   --prefix  my-cache/
@@ -341,7 +347,6 @@ export CDV_GCS_CACHE_PROJECT=em-270621
 uv run cdv-warm-cache \
   --datastack   minnie65_phase3_v1 \
   --mat-version <mv> \
-  --no-warm \
   --expires     2028-01-15
 ```
 
@@ -352,9 +357,10 @@ operator action, not a misconfiguration. Marking a version is the
 declaration "this version is stable enough to back a public-facing
 example, and we want its cache entries to survive lifecycle sweeps."
 
-`--no-warm` writes only the marker file; drop the flag to also pre-warm
-the L2 cache for that version's proofread cells (a 20–30 min pass per
-datastack — see `tools/warm_cache.py:1-36`).
+The command writes the marker file and nothing else — it needs GCS ADC
+only and constructs no CAVE client. The cache itself fills from ordinary
+user traffic: the first request for a given key pays the CAVE
+round-trip, every pod afterwards reads it from L2.
 
 ## Retention classes (default vs longlived)
 
@@ -394,9 +400,9 @@ new version is marked, individual pods may still see the old (empty)
 longlived set. Behavior during that window:
 
 - **Reads** for the newly-marked version look up `cache/default/`
-  paths. Warming-script writes are under `cache/longlived/`, so the
-  lookup misses → request falls through to CAVE for one round-trip.
-  Annoying, not broken.
+  paths while later pods write under `cache/longlived/`, so the lookup
+  misses → request falls through to CAVE for one round-trip. Annoying,
+  not broken.
 - **Writes** by request handlers go to `cache/default/`. Those
   duplicate objects get swept by the 2-day rule. Wasted bytes; no
   correctness impact.
@@ -405,9 +411,9 @@ longlived set. Behavior during that window:
   deterministic for a given mat_version regardless of which partition
   serves the lookup.
 
-`cdv-warm-cache` calls the registry's `invalidate(...)` method after
-writing the marker file so the script's own process doesn't suffer
-this window.
+The window is bounded by `CDV_LONGLIVED_VERSIONS_TTL_SECONDS` (5 min by
+default) and costs at most a few duplicated objects under
+`cache/default/`, which the 2-day rule sweeps.
 
 ## Datastack aliasing
 
@@ -439,11 +445,11 @@ df, decoration tables, soma summary, spatial features) via the
 `cache_datastack(...)` helper in `services/cache_lifecycle.py`. One
 edit to the YAML, every cache layer agrees.
 
-## Pre-warming with `cdv-warm-cache`
+## Marking a release with `cdv-warm-cache`
 
-For public releases, the operator runs the warming script once per
-release to populate the `cache/longlived/` partition before users
-arrive:
+For public releases, the operator marks the version once per release so
+its cache entries land in — and stay in — the `cache/longlived/`
+partition:
 
 ```bash
 CDV_GCS_CACHE_BUCKET=...                    \
@@ -455,28 +461,17 @@ uv run cdv-warm-cache                       \
     --expires      2028-01-15
 ```
 
-CAVE auth comes from `~/.cloudvolume/secrets/cave-secret.json` — mount
-or write a service-account credential there. `--no-warm` (marker-only
-mode) skips CAVE entirely and needs only GCS ADC.
+One operation: writes/updates the marker file to add v1764 to the
+longlived set, as an idempotent merge that preserves existing entries.
+It needs GCS ADC only — no CAVE credential, no `create_app()`, no
+service-side identity of any kind. (The command name predates the
+removal of its warming pass; the entry point kept its name.)
 
-Two operations, default both run in sequence:
-
-1. **Mark.** Writes/updates the marker file to add v1764 to the
-   longlived set. Idempotent merge — existing entries are preserved.
-2. **Warm.** For each cell in the proofread set, fetches both
-   directions of the synapse df via `NeuronQuery._synapse_df`. The L2
-   write happens automatically as a side effect. Parallelized
-   (default 8 workers); ~25 min for 2000 cells.
-
-The cell list comes from the per-datastack YAML's `synapse_warmup`
-block (which proofreading table to query and how to filter), or from
-an explicit `--root-ids-file <path>` for ad-hoc lists. The script
-refuses to warm if the version isn't marked longlived — passes the
-operator's intent through the safety check rather than silently
-warming into a 2-day-sweep partition.
-
-Re-runs are cheap: cells already in L2 return instantly via the SWR
-read path; only failed cells from the prior run pay CAVE again.
+There is no pre-warming pass. The cache fills from real traffic: the
+first request for a given `(datastack, mat_version, table)` pays the
+CAVE round-trip under the requesting user's token, and every pod
+afterwards reads it out of L2. Marking the version first is what makes
+those entries survive the 2-day sweep.
 
 ## What happens during typical scenarios
 
@@ -528,7 +523,7 @@ just don't happen. **Service stays up; ops sees `gcs_get_failed` /
 JSON/YAML documents use the strict `DocumentObjectStore` policy over the same
 GCS byte transport. Personal-recipe list/save/delete calls return
 `503 recipe_storage_unavailable` during an outage instead of presenting an
-empty catalog or false success. Marker writes fail the warming command; the
+empty catalog or false success. Marker writes fail the marking command; the
 request-time long-lived registry deliberately catches read failures and routes
 to the default retention class until GCS recovers.
 
@@ -537,8 +532,8 @@ to the default retention class until GCS recovers.
 A frequent and intentional win of this design. 30 students on 30
 sticky-pinned pods hitting the same demo neuron:
 
-- Student 1 (or the warmer, see below): cold L1 + cold L2 → CAVE round-trip
-  → populates L1 + writes L2.
+- Student 1: cold L1 + cold L2 → CAVE round-trip → populates L1 +
+  writes L2.
 - Students 2–30: cold L1 + warm L2 → ~30ms × 2 GCS reads per decoration
   snapshot, plus ~30ms × 2 for the synapse dfs. Total decoration
   amortization: roughly one CAVE round-trip across the whole class.
@@ -547,10 +542,9 @@ Without L2, every pod was cold and every student paid the full CAVE price.
 
 **Pre-warming for a known class window**: hit the demo neuron(s) once
 before class starts so the bucket is populated before the first student
-arrives. A `curl` against `/connectivity` for each demo cell ID is enough.
-For recurring-class deployments, register the relevant tables in
-`decoration_warmup` (per-datastack YAML) and let `PeriodicWarmer` keep
-them hot continuously.
+arrives. A `curl` against `/connectivity` for each demo cell ID (with a
+real user token) is enough — there is no background warmer, so a real
+request is the only thing that fills the cache.
 
 ### Bucket-wide TTL config change
 
@@ -577,13 +571,12 @@ python -c "import pickle; v, ts = pickle.load(open('/tmp/snap.pkl','rb')); print
 ### Bust one snapshot (poisoned data, urgent invalidation)
 
 ```bash
-gsutil rm gs://my-cdv-cache/cache/cell_type/minnie65_public/1718/aibs_cell_info.pkl
+gsutil rm gs://my-cdv-cache/cache/default/table/v1/minnie65_public/1718/aibs_cell_info.pkl
 ```
 
 The next request that needs that decoration falls through to CAVE,
-populates L1, and writes a fresh L2 object on the way back. If the warmer
-runs that table on a periodic schedule, it'll also rewrite within the
-warmer's interval (default 1 hour) without any user request.
+populates L1, and writes a fresh L2 object on the way back. Nothing
+rewrites it in the meantime — only user traffic refills the cache.
 
 There is no app endpoint for this. If it becomes a frequent operation, a
 small `cdv-cache-evict <key>` CLI is a 30-line addition wired off
@@ -595,21 +588,20 @@ small `cdv-cache-evict <key>` CLI is a 30-line addition wired off
 gsutil -m rm -r gs://my-cdv-cache/cache/
 ```
 
-Subsequent reads all become CAVE round-trips until the warmer + on-demand
-fetches refill. **Do this carefully** — until L2 is populated, every cold
+Subsequent reads all become CAVE round-trips until on-demand fetches
+refill. **Do this carefully** — until L2 is populated, every cold
 pod pays a full CAVE fetch on every decoration request. For a low-traffic
 deploy window this is fine; for a high-traffic one, prefer per-kind
 selective wiping.
 
-### Wipe one kind (e.g. forced re-warm of cell_type tables)
+### Wipe one kind (e.g. forced refetch of decoration tables)
 
 ```bash
-gsutil -m rm -r gs://my-cdv-cache/cache/cell_type/
+gsutil -m rm -r gs://my-cdv-cache/cache/default/table/
 ```
 
-The `PeriodicWarmer` will repopulate within `interval_seconds` (typically
-1 hour). User requests during the window pay CAVE round-trips and
-populate as a side effect.
+User requests repopulate it: each one pays a CAVE round-trip and writes
+the fresh object as a side effect.
 
 ## Monitoring
 
@@ -647,16 +639,16 @@ count and storage size. Useful sanity checks:
 **The cache is fully regenerable from CAVE.** Backups are not required.
 If the bucket is lost:
 
-- Decoration mat caches: `PeriodicWarmer` repopulates on its next fire.
-- Synapse dfs: repopulate on demand as users hit neurons.
+- Decoration mat caches: repopulate on demand as users hit neurons.
+- Synapse dfs: likewise.
 - During the window: every request pays CAVE round-trips. Same as today's
   L1-only deployment, just without the cross-pod share. No data loss.
 
 If you want belt-and-suspenders, GCS native `versioning: enabled` keeps
 overwritten objects for a configurable retention. Not recommended for the
 cache use case — it doubles storage with no real benefit, since old
-versions are stale-by-construction (the warmer only overwrites with
-fresher data). Skip it.
+versions are stale-by-construction (a write only ever replaces an entry
+with fresher data). Skip it.
 
 ## Things this design intentionally does not do
 

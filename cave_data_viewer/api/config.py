@@ -7,7 +7,15 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 _DEFAULTS = {
     "GLOBAL_SERVER_ADDRESS": None,
     "DEFAULT_DATASTACK": None,
-    "CORS_ORIGINS": ["http://localhost:5173"],
+    # Empty by default: the deployed SPA is same-origin with the API
+    # (Flask serves `frontend/dist` under the same prefix), so no
+    # deployment needs cross-origin credentialed requests. `CORS(...)`
+    # is skipped entirely when this is empty — a default that echoed a
+    # dev origin back with `supports_credentials` is a cookie-theft
+    # surface nobody asked for. Local dev sets
+    # `CDV_CORS_ORIGINS=http://localhost:5173` if it wants to bypass the
+    # Vite proxy.
+    "CORS_ORIGINS": [],
     "SPELUNKER_URL": "https://spelunker.cave-explorer.org",
     "CACHE_TABLE_META_TTL_SECONDS": 60 * 60,
     "CACHE_INFO_TTL_SECONDS": 24 * 60 * 60,
@@ -62,7 +70,30 @@ _DEFAULTS = {
     # mark — values served are always correct; only the choice of L2
     # partition lags.
     "LONGLIVED_VERSIONS_TTL_SECONDS": 300,
+    # Safety-net socket timeouts for CAVE. Read `cave.py` for the
+    # rationale — these bound the unreachable/black-holed case, not
+    # slow-but-alive queries. Mirrored as module-level defaults in
+    # `cave.py` (read from the same env vars) because the global
+    # session hook there runs at import, before any app exists.
+    "CAVE_CONNECT_TIMEOUT_SECONDS": 10,
+    "CAVE_READ_TIMEOUT_SECONDS": 300,
+    # Per-call GCS HTTP timeout. Consumed directly from the environment
+    # by `services/blob_store.py` (which is deliberately Flask-free);
+    # listed here so `cdv-check-config` and the env-var docs enumerate it.
+    "GCS_TIMEOUT_SECONDS": 60,
+    # Request-body ceiling. Every POST body in this API is a list of ids
+    # or a small filter spec; 16 MiB is orders of magnitude above the
+    # largest legitimate one (a 10k-id lasso is ~200 KB) and stops an
+    # unbounded upload from being buffered into a worker thread.
+    "MAX_CONTENT_LENGTH_BYTES": 16 * 1024 * 1024,
+    # Per-direction partner ceiling on /connectivity. See
+    # `services/neuron.py::_apply_partner_cap`.
+    "MAX_PARTNERS": 5000,
 }
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def configure_app(app: Flask, overrides: dict | None = None) -> None:
@@ -87,9 +118,37 @@ def configure_app(app: Flask, overrides: dict | None = None) -> None:
         if not bare.startswith(("http://", "https://")):
             bare = f"https://{bare}"
         app.config["GLOBAL_SERVER_ADDRESS"] = bare.rstrip("/")
+    _reject_middle_auth_disabled()
     if overrides:
         app.config.update(overrides)
+    # Flask's own knob, so it must live under its canonical key; the
+    # `CDV_MAX_CONTENT_LENGTH_BYTES` alias above is what operators set.
+    app.config["MAX_CONTENT_LENGTH"] = int(app.config["MAX_CONTENT_LENGTH_BYTES"])
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+
+def _reject_middle_auth_disabled() -> None:
+    """Refuse to boot with middle-auth's own `AUTH_DISABLED` escape hatch.
+
+    `middle_auth_client` honours `AUTH_DISABLED=true` by making every
+    `@auth_required` a no-op — but it does so silently, and this app
+    already has an explicit, greppable dev switch (`CDV_DEV_AUTH_BYPASS`).
+    Two independent ways to turn off auth is one too many: an operator who
+    sets the middle-auth one (copied from another service's manifest)
+    would ship an unauthenticated deployment with nothing in our config
+    surface hinting at it. Fail loudly at startup instead.
+    """
+    if os.environ.get("AUTH_DISABLED", "").strip().lower() != "true":
+        return
+    if _is_truthy_env("CDV_DEV_AUTH_BYPASS"):
+        return
+    raise RuntimeError(
+        "AUTH_DISABLED=true is set but CDV_DEV_AUTH_BYPASS is not. "
+        "middle_auth_client's AUTH_DISABLED switch is not supported by this "
+        "app: it disables authentication on every endpoint with no local "
+        "signal that it happened. Unset AUTH_DISABLED for a real deployment, "
+        "or set CDV_DEV_AUTH_BYPASS=1 if you intended a local dev server."
+    )
 
 
 def _coerce(default, raw: str):

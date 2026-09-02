@@ -6253,3 +6253,145 @@ details.tour-section > summary > h4 {
   to { transform: rotate(360deg); }
 }
 .sidebar-examples-link a:hover { text-decoration: underline; }
+
+/* ---- Global connection banners -------------------------------------------
+   Fixed to the top of the viewport, above every panel, because the two
+   conditions they report (session gone, upstream down) invalidate whatever
+   the user is looking at. They stack vertically when both are up — auth
+   first, since re-authenticating is the prerequisite for anything else.
+   Semantic colors, not the app accent: --error for lost auth (nothing will
+   work until it's fixed), --warn for an upstream outage (transient). */
+.global-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px 16px;
+  font-size: 13px;
+  line-height: 1.4;
+  border-bottom: 1px solid;
+}
+/* Second banner sits below the first when both are visible. */
+.global-banner + .global-banner {
+  top: 37px;
+}
+.global-banner.auth {
+  background: #fdecea;
+  border-color: var(--error);
+  color: var(--error);
+}
+.global-banner.upstream {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.global-banner-text {
+  font-weight: var(--fw-label);
+}
+.global-banner-action {
+  background: var(--panel);
+  border: 1px solid currentColor;
+  border-radius: var(--r-md);
+  color: inherit;
+  font-size: 12px;
+  font-weight: var(--fw-label);
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.global-banner-action:hover {
+  background: transparent;
+}
+.global-banner-dismiss {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.global-banner-dismiss:hover {
+  border-color: currentColor;
+}
+
+/* ---- Error boundary fallback ---------------------------------------------
+   Deliberately compact and inert-looking: it fills the slot the broken
+   panel occupied so the surrounding layout doesn't reflow, but it doesn't
+   compete for attention with the panels that still work. */
+.error-boundary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 16px;
+  margin: 8px;
+  background: var(--panel);
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  color: var(--muted);
+  font-size: 13px;
+}
+.error-boundary-message {
+  margin: 0;
+  color: var(--fg);
+  font-weight: var(--fw-label);
+}
+.error-boundary-detail {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.error-boundary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.error-boundary-actions button {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  color: var(--fg);
+  font-size: 12px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.error-boundary-actions button:hover {
+  border-color: var(--accent);
+}
+.error-boundary-actions .error-boundary-link {
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  text-decoration: underline;
+  padding-left: 0;
+}
+
+/* ---- Truncation notices --------------------------------------------------
+   One-liners that say "what you see is a subset". Muted so they read as a
+   caveat on the data rather than an error, but always present above the
+   affected surface — a silently capped list is a wrong conclusion waiting
+   to happen. */
+.partners-cap-notice {
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  background: var(--warn-bg);
+  border-left: 2px solid var(--warn);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  color: var(--warn);
+  font-size: 12px;
+}
+.identity-ngl-note {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: help;
+}

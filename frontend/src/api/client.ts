@@ -3,7 +3,17 @@
 //     The cookie is set by middle-auth-client during the initial SPA-shell
 //     load (see backend `_register_spa` in `api/__init__.py`); the SPA
 //     itself never handles the token directly.
+//   - Sends `X-Requested-With: XMLHttpRequest` so middle-auth-client
+//     classifies every call as programmatic. It treats a request as
+//     programmatic only if it carries `Authorization`, `X-Requested-With`,
+//     or `Origin` — and browsers omit `Origin` on a same-origin GET. Without
+//     the header an expired cookie on a GET gets a 302 to the login page
+//     (which either fails CORS or returns HTML that blows up `resp.json()`),
+//     while POSTs got a clean 401. The header makes both return 401 JSON.
 //   - Throws an ApiCallError so TanStack Query surfaces a useful message.
+//   - Publishes coarse connection events (auth lost, upstream unreachable,
+//     recovered) on a module-level bus so a single banner can react without
+//     every call site threading error state around. See `subscribeApiEvents`.
 
 import type { ApiError } from "./types";
 
@@ -17,6 +27,90 @@ export class ApiCallError extends Error {
   }
 }
 
+// ---- connection event bus --------------------------------------------------
+
+/**
+ * Coarse connection-health events, consumed by the two global banners
+ * (`SessionExpiredBanner`, `UpstreamUnavailableBanner`).
+ *
+ *   auth     — a 401 (session expired) or 403 (no access to this dataset).
+ *              Terminal: only a reload / re-auth clears it.
+ *   upstream — the backend answered 503 `upstream_unavailable`; a
+ *              dependency (CAVE or the GCS cache) is down, not the app.
+ *   ok       — a request succeeded *after* an `upstream` event, so the
+ *              dependency is back and the banner should hide. Emitted only
+ *              while an upstream banner could be showing, so the success
+ *              path costs one boolean check.
+ */
+export type ApiEvent =
+  | { kind: "auth"; status: number; message: string | null }
+  | { kind: "upstream"; service: string; message: string | null }
+  | { kind: "ok" };
+
+type ApiEventListener = (event: ApiEvent) => void;
+
+const listeners = new Set<ApiEventListener>();
+
+/**
+ * Subscribe to connection events. Returns an unsubscribe function, so a
+ * React effect can `return subscribeApiEvents(fn)` directly.
+ */
+export function subscribeApiEvents(listener: ApiEventListener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Dedupe window: a burst of parallel queries all failing the same way
+ *  (the common case — the workspace fires several requests at once) should
+ *  raise one banner, not one per request. */
+const DEDUPE_MS = 3000;
+const lastFired = new Map<string, number>();
+
+/** True while an `upstream` event is outstanding. Gates the success-path
+ *  notification so the happy path stays allocation-free. */
+let upstreamOutstanding = false;
+
+export function notifyApiEvent(event: ApiEvent): void {
+  const key =
+    event.kind === "auth"
+      ? `auth:${event.status}`
+      : event.kind === "upstream"
+        ? `upstream:${event.service}`
+        : "ok";
+  const now = Date.now();
+  const prev = lastFired.get(key);
+  if (prev !== undefined && now - prev < DEDUPE_MS) return;
+  lastFired.set(key, now);
+
+  if (event.kind === "upstream") {
+    upstreamOutstanding = true;
+  } else if (event.kind === "ok") {
+    upstreamOutstanding = false;
+    // A recovery clears the upstream dedupe stamps so a relapse raises the
+    // banner again immediately rather than waiting out the window.
+    for (const k of [...lastFired.keys()]) {
+      if (k.startsWith("upstream:")) lastFired.delete(k);
+    }
+  }
+
+  for (const listener of listeners) {
+    try {
+      listener(event);
+    } catch {
+      // A broken subscriber must not break the fetch that notified it.
+    }
+  }
+}
+
+/** Test seam — drops subscribers and dedupe state. */
+export function resetApiEvents(): void {
+  listeners.clear();
+  lastFired.clear();
+  upstreamOutstanding = false;
+}
+
 interface RequestOptions {
   method?: "GET" | "POST";
   body?: unknown;
@@ -25,7 +119,11 @@ interface RequestOptions {
 }
 
 export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    // Marks the call programmatic for middle-auth-client — see the header
+    // note at the top of this file.
+    "X-Requested-With": "XMLHttpRequest",
+  };
   // The app is served under a path prefix (BASE_URL, e.g. "/cave-diver/").
   // Call sites pass root-relative paths like "/api/v1/..."; prepend the
   // prefix here so the prefix lives in exactly one place. BASE_URL always
@@ -56,7 +154,19 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     } catch {
       // ignore
     }
+    if (resp.status === 401 || resp.status === 403) {
+      notifyApiEvent({
+        kind: "auth",
+        status: resp.status,
+        message: body?.message ?? null,
+      });
+    } else if (body?.code === "upstream_unavailable") {
+      const service =
+        typeof body.details?.service === "string" ? body.details.service : "cave";
+      notifyApiEvent({ kind: "upstream", service, message: body.message ?? null });
+    }
     throw new ApiCallError(resp.status, body);
   }
+  if (upstreamOutstanding) notifyApiEvent({ kind: "ok" });
   return resp.json() as Promise<T>;
 }

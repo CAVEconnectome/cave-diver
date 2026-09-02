@@ -36,11 +36,18 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     configure_app(app, overrides=config_overrides)
     _wire_feature_tables_base_uri(app)
     _init_deployment_config_caches(app)
-    CORS(
-        app,
-        resources={f"{URL_PREFIX}/api/*": {"origins": app.config["CORS_ORIGINS"]}},
-        supports_credentials=True,
-    )
+    # Only install CORS when an operator explicitly listed origins.
+    # `supports_credentials=True` with a permissive/vestigial origin list
+    # is how a cookie-authenticated API leaks itself to any page that
+    # happens to be named; with no configured origins the SPA is
+    # same-origin anyway and no CORS headers should be emitted at all.
+    cors_origins = app.config.get("CORS_ORIGINS") or []
+    if cors_origins:
+        CORS(
+            app,
+            resources={f"{URL_PREFIX}/api/*": {"origins": cors_origins}},
+            supports_credentials=True,
+        )
     register_error_handlers(app)
     # Order matters:
     #   1. Longlived registry must be ready before any cache that uses

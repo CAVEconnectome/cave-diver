@@ -46,28 +46,6 @@ root_id_lookup_alt_tables:
 #       column: size
 #       agg: median
 
-# ---- decoration warmup ------------------------------------------------
-# Periodic refresh of whole-decoration-table caches at the latest valid
-# mat version. Set `startup_delay_seconds` to a few minutes in
-# autoscaling deployments so pod scale-up doesn't thunder into CAVE.
-# decoration_warmup:
-#   enabled: true
-#   tables:
-#     - <CAVE CELL TYPE TABLE>
-#   warm_soma_table: true
-#   interval_seconds: 3600
-#   startup_delay_seconds: 180
-
-# ---- synapse warmup ----------------------------------------------------
-# Warm synapse caches for cells named by a proofreading-status table.
-# synapse_warmup:
-#   source:
-#     table: <PROOFREADING STATUS TABLE>
-#     root_id_column: pt_root_id
-#     filters: {status_axon: "eq:true"}
-#   max_cells: 2000
-#   parallel_workers: 8
-
 # ---- feature explorer -------------------------------------------------
 # Enable /explore for this datastack. The embedding catalog lives at
 # <CDV_FEATURE_TABLES_BASE_URI>/feature_tables/<datastack>/ — new

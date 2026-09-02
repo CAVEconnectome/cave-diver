@@ -9,6 +9,7 @@ import { isSelKey } from "../plots/urlState";
 import { useSessionRecipe } from "../tours/sessionRecipe";
 import { AnalyticsRail } from "./AnalyticsRail";
 import { Combobox } from "./Combobox";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { IdentityStrip } from "./IdentityStrip";
 import { PartnersPane } from "./PartnersPane";
 
@@ -163,9 +164,19 @@ export function NeuronView() {
           let resolvedRoot = draftRoot.trim() || null;
           const cid = draftCellId.trim();
           if (cid) {
-            const result = await cellLookup.mutateAsync({
-              ds, matVersion, cellIds: [cid],
-            });
+            // `mutateAsync` rejects on failure. Swallow it here — the
+            // failure is already rendered inline from `cellLookup.error`
+            // below, and an uncaught rejection in a submit handler is an
+            // unhandled-promise console error with no user-visible value.
+            // Same pattern as `hooks/useNglLink.ts`.
+            let result;
+            try {
+              result = await cellLookup.mutateAsync({
+                ds, matVersion, cellIds: [cid],
+              });
+            } catch {
+              return; // leave the URL alone; the error renders below
+            }
             const mapped = result.cell_to_root[cid];
             if (mapped) {
               resolvedRoot = mapped;
@@ -398,14 +409,19 @@ export function NeuronView() {
                         </button>
                       </div>
                     )}
-                    <AnalyticsRail
-                      ds={ds}
-                      rootId={rootId}
-                      matVersion={matVersion}
-                      bundle={connectivity.data}
-                      decorationTables={decorationTables}
-                      cells={cells}
-                    />
+                    {/* Plotly renders user-configured bindings over
+                        server data; a malformed figure used to take the
+                        whole SPA down with it. Contain it to the rail. */}
+                    <ErrorBoundary label="plot rail">
+                      <AnalyticsRail
+                        ds={ds}
+                        rootId={rootId}
+                        matVersion={matVersion}
+                        bundle={connectivity.data}
+                        decorationTables={decorationTables}
+                        cells={cells}
+                      />
+                    </ErrorBoundary>
                   </>
                 )}
               </div>

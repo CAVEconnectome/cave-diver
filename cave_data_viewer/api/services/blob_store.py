@@ -8,10 +8,74 @@ misses, while document adapters should normally let them reach the caller.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import Any, NoReturn
 
 logger = logging.getLogger("cdv.gcs")
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("ignoring non-numeric %s=%r; using %s", name, raw, default)
+        return default
+
+
+# Per-call HTTP timeout for GCS. google-cloud-storage defaults to 60s
+# already; we pass it explicitly so the value is visible and tunable
+# rather than an implicit library default that could shift under us.
+DEFAULT_TIMEOUT_SECONDS = _env_float("CDV_GCS_TIMEOUT_SECONDS", 60.0)
+
+# Retry deadline. `DEFAULT_RETRY` retries idempotent operations with
+# exponential backoff; left alone its deadline can stack multiple
+# minutes onto a request that is already going to fail. Every GCS call
+# in this app is a cache read/write or a small document fetch, so a
+# 30s ceiling on the whole retry sequence is the right trade: a
+# transient 503 still recovers, a sustained outage fails fast enough
+# that the L1/CAVE fallback path runs inside the request budget.
+_RETRY_DEADLINE_SECONDS = _env_float("CDV_GCS_RETRY_DEADLINE_SECONDS", 30.0)
+
+_retry_lock = threading.Lock()
+_retry_cached: Any | None = None
+
+
+def _bounded_retry() -> Any:
+    """`DEFAULT_RETRY` with a bounded deadline, or None if unavailable.
+
+    Resolved lazily (and memoised) so importing this module never pulls
+    in the google SDK — GCS is an optional deployment feature.
+    """
+    global _retry_cached
+    if _retry_cached is None:
+        with _retry_lock:
+            if _retry_cached is None:
+                try:
+                    from google.cloud.storage.retry import DEFAULT_RETRY
+
+                    _retry_cached = DEFAULT_RETRY.with_deadline(
+                        _RETRY_DEADLINE_SECONDS
+                    )
+                except Exception:  # pragma: no cover - SDK shape drift
+                    logger.warning(
+                        "google.cloud.storage.retry.DEFAULT_RETRY unavailable; "
+                        "falling back to library default retry policy",
+                        exc_info=True,
+                    )
+                    _retry_cached = False
+    return None if _retry_cached is False else _retry_cached
+
+
+def _call_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"timeout": DEFAULT_TIMEOUT_SECONDS}
+    retry = _bounded_retry()
+    if retry is not None:
+        kwargs["retry"] = retry
+    return kwargs
 
 
 class BlobStoreError(RuntimeError):
@@ -72,7 +136,7 @@ class GcsBlobStore:
         object_name = self.object_name(relative_name)
         try:
             bucket = self._lazy_client().bucket(self._bucket_name)
-            return bucket.blob(object_name).download_as_bytes()
+            return bucket.blob(object_name).download_as_bytes(**_call_kwargs())
         except Exception as exc:
             self._raise_error("read", object_name, exc)
 
@@ -89,6 +153,7 @@ class GcsBlobStore:
             bucket.blob(object_name).upload_from_string(
                 value,
                 content_type=content_type,
+                **_call_kwargs(),
             )
         except Exception as exc:
             self._raise_error("write", object_name, exc)
@@ -97,7 +162,7 @@ class GcsBlobStore:
         object_prefix = self.object_name(relative_prefix)
         try:
             bucket = self._lazy_client().bucket(self._bucket_name)
-            blobs = bucket.list_blobs(prefix=object_prefix)
+            blobs = bucket.list_blobs(prefix=object_prefix, **_call_kwargs())
             return sorted(
                 blob.name[len(self._prefix) :]
                 for blob in blobs
@@ -110,7 +175,7 @@ class GcsBlobStore:
         object_name = self.object_name(relative_name)
         try:
             bucket = self._lazy_client().bucket(self._bucket_name)
-            bucket.blob(object_name).delete()
+            bucket.blob(object_name).delete(**_call_kwargs())
         except Exception as exc:
             self._raise_error("delete", object_name, exc)
 

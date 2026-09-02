@@ -1,8 +1,8 @@
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 
-from ..auth import auth_required, current_token, is_dev_bypass
-from ..cave import request_client
+from ..auth import auth_required
 from ..errors import ApiError
+from ._helpers import make_request_client_factory, raise_upstream_or_502
 from ..services.datastack_config import (
     aligned_volume_config_for,
     check_live_allowed,
@@ -115,20 +115,8 @@ def make_plot(ds: str, spec_name: str):
     ft_query: FeatureTableQuery | None = None
     spatial_provider = None
     with timer("plot_endpoint_setup"):
+        client_factory = make_request_client_factory(ds, mat_version)
         try:
-            token = current_token()
-            bypass = is_dev_bypass()
-            server_address = current_app.config["GLOBAL_SERVER_ADDRESS"]
-
-            def client_factory():
-                return request_client(
-                    datastack_name=ds,
-                    server_address=server_address,
-                    auth_token=token,
-                    dev_bypass=bypass,
-                    materialize_version=mat_version,
-                )
-
             client = client_factory()
         except ValueError as exc:
             raise ApiError(401, "no_auth_token", str(exc)) from exc
@@ -206,6 +194,5 @@ def make_plot(ds: str, spec_name: str):
     except ValueError as exc:
         raise ApiError(422, "plot_invalid_request", str(exc)) from exc
     except Exception as exc:
-        raise ApiError(502, "plot_render_failed",
-                       f"Failed to render plot: {type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(exc, "plot_render_failed", "Failed to render plot")
     return jsonify(result)

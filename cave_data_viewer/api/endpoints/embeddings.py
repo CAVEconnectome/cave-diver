@@ -29,6 +29,7 @@ from flask import Blueprint, jsonify, request
 from ..auth import auth_required
 from ._helpers import (
     make_request_client_factory,
+    raise_upstream_or_502,
     request_client_or_401,
     resolve_embedding_or_404,
     resolve_ft_or_404,
@@ -75,11 +76,9 @@ def list_feature_tables(ds: str):
     try:
         manifest = src.list()
     except ValueError as exc:
-        raise ApiError(
-            502,
-            "manifest_unavailable",
-            f"could not load feature explorer manifest: {exc}",
-        ) from exc
+        raise_upstream_or_502(
+            exc, "manifest_unavailable", "could not load feature explorer manifest"
+        )
 
     return jsonify(
         {

@@ -161,6 +161,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # tini reaps zombies and forwards signals; gunicorn runs the WSGI app
 # factory directly. `--access-logfile -` sends access logs to stdout
 # alongside the structured timing logs from `services/timing.py`.
+#
+# `--access-logformat` overrides gunicorn's default, which logs `%(r)s`
+# — the full request line, query string included. middle-auth's login
+# redirect lands users on `...?middle_auth_token=<token>`, so the
+# default format writes live bearer tokens into the pod's stdout and
+# from there into whatever log aggregator the cluster ships to. This
+# format uses `%(U)s` (path only) plus the method and protocol
+# separately, which keeps the same information minus the query string.
 # The Python config installs a worker-exit hook that stops the periodic
 # warmer, drains revalidation work, and flushes pending GCS cache writes.
 # `--worker-tmp-dir /dev/shm` sidesteps an old K8s perf cliff where
@@ -193,5 +201,6 @@ CMD ["sh", "-c", "exec gunicorn \
         --graceful-timeout ${CDV_GRACEFUL_TIMEOUT} \
         --worker-tmp-dir /dev/shm \
         --access-logfile - \
+        --access-logformat '%(h)s %(l)s %(u)s %(t)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s \"%(a)s\"' \
         --error-logfile - \
         'cave_data_viewer.api:create_app()'"]
