@@ -1,20 +1,36 @@
 """Tests for CDV_FEATURE_TABLES_BASE_URI wiring into app.config."""
 
+from unittest.mock import patch
+
 from cave_data_viewer.api import create_app
 from cave_data_viewer.api.services.datastack_config import _REPO_ROOT_CONFIG
 
 
-def test_base_uri_defaults_to_repo_config_when_env_unset(monkeypatch):
-    """No env var => default to the repo's config/ as a file:// URI."""
+def test_base_uri_defaults_to_the_gated_repo_config(monkeypatch):
+    """No env var => the repo-root config bundle as a file:// URI, but only
+    when the gate accepts it (a `datastacks/` subdirectory present)."""
     monkeypatch.delenv("CDV_FEATURE_TABLES_BASE_URI", raising=False)
-    app = create_app()
-    uri = app.config["FEATURE_TABLES_BASE_URI"]
-    assert uri.startswith("file://")
-    assert uri.endswith("/")  # convention: directory URIs end in /
-    # No bundled defaults is a supported deployment: the target directory
-    # may be absent, in which case the catalog is simply empty. Pin the
-    # deterministic target rather than requiring that optional directory.
-    assert uri == f"file://{_REPO_ROOT_CONFIG}/"
+    with patch(
+        "cave_data_viewer.api.services.datastack_config._repo_root_config_dir",
+        return_value=_REPO_ROOT_CONFIG,
+    ):
+        app = create_app()
+    assert app.config["FEATURE_TABLES_BASE_URI"] == f"file://{_REPO_ROOT_CONFIG}/"
+
+
+def test_base_uri_falls_back_to_the_docker_mount_when_gate_rejects(monkeypatch):
+    """A wheel install with no repo-root `config/datastacks/` must not point
+    the catalog at whatever stray `config/` sits next to the package. The
+    fallback is the Docker bind-mount target, which may not exist yet — an
+    absent directory yields an empty catalog, which is the correct
+    behavior under the no-bundled-defaults policy."""
+    monkeypatch.delenv("CDV_FEATURE_TABLES_BASE_URI", raising=False)
+    with patch(
+        "cave_data_viewer.api.services.datastack_config._repo_root_config_dir",
+        return_value=None,
+    ):
+        app = create_app()
+    assert app.config["FEATURE_TABLES_BASE_URI"] == "file:///app/config/"
 
 
 def test_base_uri_from_env_overrides_default(monkeypatch):

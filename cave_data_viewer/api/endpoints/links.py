@@ -2,7 +2,12 @@ from flask import Blueprint, current_app, jsonify, request
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import int_or_422, raise_upstream_or_502, request_client_or_401
+from ._helpers import (
+    bind_request_context,
+    int_or_422,
+    raise_upstream_or_502,
+    request_client_or_401,
+)
 from ..services import state as ngl
 from ..services.datastack_config import (
     aligned_volume_config_for,
@@ -29,6 +34,7 @@ def make_link(ds: str):
         raise ApiError(422, "missing_root_id", "query.root_id is required")
     selected_partner_ids = query.get("selected_partner_ids")
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version, root_id=str(root_id), template=template_name)
 
     try:
         check_live_allowed(ds, mat_version)
@@ -165,6 +171,7 @@ def make_segments_link(ds: str):
         visible_ids &= seen
 
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version, n_segments=len(seen))
     try:
         check_live_allowed(ds, mat_version)
     except ValueError as exc:

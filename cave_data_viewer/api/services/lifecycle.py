@@ -48,6 +48,23 @@ def shutdown_app_resources(app: Any, *, wait: bool = True) -> None:
                     "application_resource_shutdown_failed resource=%s", name
                 )
 
+    # Request-path cold decoration fetches. Dropped between the
+    # revalidators and the L2 drain: a cold fetch never enqueues an L2
+    # write of its own (its caller does, on the request thread, which is
+    # already gone by shutdown), so nothing downstream is waiting on it —
+    # and unlike a revalidation it has a live HTTP request behind it that
+    # has already given up. `cancel_futures=True` + `wait=False` means a
+    # queued fetch is dropped outright and an in-flight one is left to
+    # exit with the process rather than holding the exit hook open.
+    cold_fetch_pool = extensions.get("dcv_cold_fetch_pool")
+    if cold_fetch_pool is not None:
+        try:
+            cold_fetch_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logger.exception(
+                "application_resource_shutdown_failed resource=cold_fetch_pool"
+            )
+
     l2_writer = extensions.get("dcv_l2_writer")
     if l2_writer is not None:
         try:

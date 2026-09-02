@@ -167,7 +167,10 @@ def test_raise_upstream_or_502_sanitises_and_logs(caplog, monkeypatch):
     # The raw text must not reach the client, but must reach the log,
     # joined to the client's request id.
     assert "internal-host" not in str(err.details)
-    assert any(err.details["request_id"] in r.message for r in caplog.records)
+    assert any(
+        getattr(r, "request_id", None) == err.details["request_id"]
+        for r in caplog.records
+    )
     assert any("internal-host" in r.exc_text for r in caplog.records if r.exc_text)
 
 

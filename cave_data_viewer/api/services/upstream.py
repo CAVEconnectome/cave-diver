@@ -26,11 +26,12 @@ Design notes:
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import Any, NoReturn
 
 from ..auth import is_dev_bypass
 from ..errors import ApiError
+from .observability import current_request_id
+from .observability import new_request_id as _new_id
 
 _LOG = logging.getLogger("cdv.upstream")
 
@@ -65,9 +66,15 @@ _SERVICE_LABELS = {"cave": "CAVE", "gcs": "Cloud Storage"}
 
 
 def new_request_id() -> str:
-    """Short correlation id shared by the client-visible error body and
-    the server-side log line."""
-    return uuid.uuid4().hex[:12]
+    """The correlation id shared by the client-visible error body, the
+    ``X-Request-Id`` response header and the server-side log line.
+
+    Inside a request that is *the* request's id (assigned by
+    ``observability.init_observability``), so the three always agree.
+    Outside one — a background revalidation thread, a CLI tool — there is
+    nothing to correlate with, so a fresh id is minted.
+    """
+    return current_request_id() or _new_id()
 
 
 def dev_error_details(exc: BaseException) -> dict[str, Any]:
@@ -173,6 +180,18 @@ def classify_upstream_error(exc: BaseException) -> ApiError | None:
             return None
         service = _service_for_chain(chain)
         label = _SERVICE_LABELS.get(service, service)
+        # WARNING, not ERROR: an upstream outage is not this service
+        # misbehaving, but it is the single most common cause of a user
+        # reporting "the tool is broken", so it must be greppable by the
+        # request id the user was shown.
+        _LOG.warning(
+            "upstream_unavailable",
+            extra={
+                "upstream_service": service,
+                "reason": type(match).__name__,
+                "request_id": new_request_id(),
+            },
+        )
         return ApiError(
             503,
             "upstream_unavailable",
@@ -208,11 +227,13 @@ def raise_upstream_or_502(
     # `exc_info=exc` rather than `.exception()`: the traceback must be
     # attached even when a caller invokes this outside an `except` block.
     (logger or _LOG).error(
-        "upstream_call_failed code=%s request_id=%s message=%s",
-        code,
-        request_id,
-        message,
+        "upstream_call_failed",
         exc_info=exc,
+        extra={
+            "error_code": code,
+            "request_id": request_id,
+            "detail": message,
+        },
     )
     details: dict[str, Any] = {
         "reason": type(exc).__name__,

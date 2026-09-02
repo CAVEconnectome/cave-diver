@@ -18,6 +18,7 @@ from cachetools import TTLCache
 from flask import current_app
 
 from .keys import is_live
+from .observability import log_context
 from .query_runner import run_query
 from .tables import is_view_name
 from .timing import timer
@@ -1239,10 +1240,19 @@ def lookup_decorations(
                     # Treat as a miss for this request rather than failing
                     # the whole bundle: the other decorations are still
                     # useful, and the next request re-tries the fetch.
+                    # WARNING with the request id attached (by the
+                    # observability filter): a user reporting "the cell
+                    # type column was blank" is joined to this line by
+                    # the id in the error/`X-Request-Id` they saw.
                     logger.warning(
-                        "decoration_cold_fetch_timeout ds=%s mv=%s kind=%s table=%s "
-                        "timeout=%ss",
-                        ds, mat_version, kind, table, _COLD_FETCH_TIMEOUT_SECONDS,
+                        "decoration_cold_fetch_timeout",
+                        extra={
+                            "datastack": ds,
+                            "mat_version": mat_version,
+                            "kind": kind,
+                            "table": table,
+                            "timeout_s": _COLD_FETCH_TIMEOUT_SECONDS,
+                        },
                     )
                     continue
                 if kind == "num_soma":
@@ -1402,6 +1412,11 @@ def lookup_decorations(
             table_served_at=table_served_at,
             minted_at=minted_at,
         )
+        # On the request's timing line: a slow request that also minted a
+        # ticket was served stale decorations and is waiting on a
+        # background refresh — a different story from a slow request that
+        # actually paid the CAVE round-trip.
+        log_context(ticket_minted=True, ticket_id=ticket_id)
         revalidation = {
             "ticket_id": ticket_id,
             "pending_root_ids": list(served.keys()),

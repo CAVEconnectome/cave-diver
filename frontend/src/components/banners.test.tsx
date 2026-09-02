@@ -71,6 +71,23 @@ describe("SessionExpiredBanner", () => {
     act(() => notifyApiEvent({ kind: "upstream", service: "cave", message: null }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("shows the backend request id when the event carries one", () => {
+    // The id is the only handle a user has on the failing request when
+    // they report the problem; if it stops rendering nobody notices until
+    // an operator can't find the log line.
+    render(<SessionExpiredBanner />);
+    act(() =>
+      notifyApiEvent({ kind: "auth", status: 401, message: null, requestId: "req-abc123" }),
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Error id: req-abc123");
+  });
+
+  it("omits the id line when the event has none", () => {
+    render(<SessionExpiredBanner />);
+    act(() => notifyApiEvent({ kind: "auth", status: 401, message: null }));
+    expect(screen.getByRole("alert").textContent).not.toContain("Error id");
+  });
 });
 
 describe("UpstreamUnavailableBanner", () => {
@@ -88,6 +105,19 @@ describe("UpstreamUnavailableBanner", () => {
     expect(screen.getByRole("alert").textContent).toContain(
       "The cache service is currently unreachable.",
     );
+  });
+
+  it("shows the backend request id when the event carries one", () => {
+    render(withQueryClient(<UpstreamUnavailableBanner />));
+    act(() =>
+      notifyApiEvent({
+        kind: "upstream",
+        service: "cave",
+        message: null,
+        requestId: "req-xyz789",
+      }),
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Error id: req-xyz789");
   });
 
   it("auto-hides on a subsequent ok event", () => {

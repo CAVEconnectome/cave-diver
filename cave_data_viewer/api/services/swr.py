@@ -338,7 +338,8 @@ class SwrCache(_BaseCacheStorage):
 
     L1-only — values are stored as live Python objects, no serialization
     overhead. The L2 layer (when present, via :class:`LayeredSwrCache`)
-    does its own pickle round-trip in :class:`CacheObjectStore`.
+    does its own serialization round-trip (parquet for DataFrames, JSON
+    otherwise) in :class:`CacheObjectStore`.
 
     For data whose key pins enough invariants that any hit is
     bit-identical to a fresh fetch, use :class:`ImmutableCache` instead.

@@ -192,6 +192,13 @@ Endpoints live in `api/endpoints/`:
 - `links.py` — Neuroglancer state generation; reads `templates/links/*.yaml` (one template per link "kind": `inputs`, `outputs`, `connectivity`)
 - `plots.py` — server-side Plotly figure generation; reads `templates/plots/*.yaml` (PlotSpec)
 - `table_rows.py` — generic table/view paginated reads
+- `stats.py` — per-pod cache / executor counters (auth-gated, no upstream calls)
+
+Request ids, the JSON log format, `startup_summary` / `request_timing` /
+error log lines, and `/stats` are documented in
+[docs/observability.md](docs/observability.md); the core
+(`services/observability.py`) is dependency-free and meant to be copied
+into other Flask + middle-auth CAVE services.
 
 Services in `api/services/` are the orchestration layer: `neuron.py` builds the connectivity bundle, `decoration.py` glues the SWR cache to the per-table queries, `links.py` materializes Neuroglancer state via `nglui.statebuilder`, `plots.py` resolves a PlotSpec into a Plotly figure JSON.
 

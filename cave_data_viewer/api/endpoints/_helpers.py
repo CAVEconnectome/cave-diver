@@ -38,6 +38,8 @@ from ..services.embeddings import (
     source_for,
 )
 from ..services.embeddings.runtime import parse_mat_version
+from ..services.keys import is_live
+from ..services.observability import log_context
 
 # Re-exported so endpoint modules have one import for the "a CAVE call
 # blew up" path. The implementation lives in `services/upstream.py`
@@ -45,6 +47,43 @@ from ..services.embeddings.runtime import parse_mat_version
 # it too, and a service importing from `endpoints/` would invert the
 # layering — and cycle, since this module imports `services.embeddings`.
 from ..services.upstream import raise_upstream_or_502 as raise_upstream_or_502
+
+
+def bind_request_context(
+    ds: str | None = None,
+    mat_version: int | str | None = None,
+    **more,
+) -> None:
+    """Attach the identifying facts of this request to every log record it
+    produces — one line at handler entry.
+
+    A timing line that says a `/connectivity` call took 14 seconds is only
+    half an answer; which datastack, which materialization, which neuron,
+    and which user is the other half, and it is the half that decides
+    whether the fix is a config change, a cache warm, or an apology. Pass
+    whatever the handler knows: `root_id` (as a string — root ids exceed
+    JS/JSON number precision and log consumers should never coerce them),
+    `feature_table`, `table`.
+
+    `live` is derived here rather than passed, so no caller can report a
+    mode that disagrees with what the cache keys used. `user_id` is the
+    numeric middle-auth id and never the email — logs are retained far
+    longer than any consent to store an address in them.
+    """
+    from ..auth import current_user_id
+
+    fields: dict = dict(more)
+    if ds is not None:
+        fields["datastack"] = ds
+    # `log_context` drops None values, so a live-mode request contributes
+    # `live: true` and no `mat_version` key — which is exactly the shape
+    # the cache keys use.
+    fields["mat_version"] = mat_version
+    fields["live"] = is_live(mat_version)
+    user_id = current_user_id()
+    if user_id is not None:
+        fields["user_id"] = user_id
+    log_context(**fields)
 
 
 def int_arg_or_422(

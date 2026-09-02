@@ -144,7 +144,7 @@ def compute_spatial_features_cached(
         return _compute()
 
     # Time the lookup itself so a cold-pod L2 promotion shows up under
-    # `spatial_features_l2_hit` (the unpickle cost on a heavy 5K-cell
+    # `spatial_features_l2_hit` (the deserialization cost on a heavy 5K-cell
     # frame is non-trivial) rather than disappearing into the caller's
     # surrounding wall-time. `get_or_fetch_with_layer` additionally makes
     # the ~1.2s cold compute single-flighted: two panels of the same

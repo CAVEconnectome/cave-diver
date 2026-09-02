@@ -38,6 +38,12 @@ _DEFAULTS = {
     # and dataset recipe overlays). RevalidationExecutor deduplicates by its
     # namespaced key, so repeated stale requests cannot spawn a thread storm.
     "CATALOG_REVALIDATION_WORKERS": 2,
+    # Boot with zero datastack YAMLs. Off by default: a pod whose config
+    # mount is missing otherwise boots "fine" and serves an empty picker,
+    # which reads to an operator as a broken app rather than a broken
+    # mount. Set `CDV_ALLOW_EMPTY_CONFIG=1` for the rare deployment (or
+    # test harness) that legitimately starts with no datastacks.
+    "ALLOW_EMPTY_CONFIG": False,
     "LINK_TEMPLATE_DIR": None,
     "PLOT_TEMPLATE_DIR": None,
     "DATASTACK_CONFIG_DIR": None,

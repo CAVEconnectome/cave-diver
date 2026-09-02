@@ -551,6 +551,10 @@ function SummaryInline({
  *
  *   pending → amber chip with spinning glyph; some decoration cells may
  *             still flip in-place when the poll resolves
+ *   stale   → the refresh never landed (`decoration_status: "stale"`, set
+ *             either by the backend or by the poll giving up). The values
+ *             on screen are stale-of-unknown-age but otherwise valid, so
+ *             this is a quiet advisory, not an error.
  *   done    → muted green check; the values you see are final
  *
  * The fresh-on-first-load case (no ticket ever issued) shows "done"
@@ -566,6 +570,16 @@ function RevalidationBadge({ bundle }: { bundle: import("../api/types").Connecti
         title={`Background refresh in flight for ${nPending} partners — values may flip in place when it lands.`}
       >
         <span className="spin" aria-hidden>↻</span>{" "}refreshing decorations
+      </span>
+    );
+  }
+  if (bundle.decoration_status === "stale") {
+    return (
+      <span
+        className="reval-badge stale"
+        title="A decoration refresh didn't land, so cell types and soma counts may be older than the queried version. The values shown are still valid."
+      >
+        Annotations may be stale
       </span>
     );
   }

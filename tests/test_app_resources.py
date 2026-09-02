@@ -110,6 +110,10 @@ def test_shutdown_drains_owned_resources_in_dependency_order():
         def shutdown(self, *, wait, cancel_futures):
             calls.append(("writer", wait, cancel_futures))
 
+    class Pool:
+        def shutdown(self, *, wait, cancel_futures):
+            calls.append(("cold_fetch", wait, cancel_futures))
+
     class Decoration:
         executor = Revalidator("decoration")
 
@@ -117,6 +121,7 @@ def test_shutdown_drains_owned_resources_in_dependency_order():
         extensions = {
             "dcv_decoration": Decoration(),
             "dcv_catalog_revalidator": Revalidator("catalog"),
+            "dcv_cold_fetch_pool": Pool(),
             "dcv_l2_writer": Writer(),
         }
 
@@ -125,12 +130,57 @@ def test_shutdown_drains_owned_resources_in_dependency_order():
     shutdown_app_resources(app, wait=True)
 
     # Revalidators first: a completed refresh may enqueue an L2 write as
-    # its last act, so the writer drains last.
+    # its last act, so the writer drains last. The cold-fetch pool sits in
+    # between and is always dropped outright — the HTTP request behind a
+    # cold fetch has already given up, and nothing downstream waits on it.
     assert calls == [
         ("catalog", True),
         ("decoration", True),
+        ("cold_fetch", False, True),
         ("writer", True, False),
     ]
+
+
+def test_cold_fetch_pool_is_a_real_executor_and_is_shut_down():
+    """The wiring, not just the ordering: `create_app` owns the pool and
+    `shutdown_app_resources` must actually stop it, or a rolling restart
+    leaves eight threads holding CAVE sockets open."""
+    app = create_app({"GCS_CACHE_BUCKET": None})
+    pool = app.extensions["dcv_cold_fetch_pool"]
+    assert pool._max_workers == 8
+
+    shutdown_app_resources(app, wait=False)
+    assert pool._shutdown is True
+
+
+def test_shutdown_survives_a_broken_cold_fetch_pool(caplog):
+    """One resource failing must not skip the L2 drain behind it."""
+    calls: list[str] = []
+
+    class BrokenPool:
+        def shutdown(self, **_kwargs):
+            calls.append("cold_fetch")
+            raise RuntimeError("pool wedged")
+
+    class Writer:
+        def shutdown(self, *, wait, cancel_futures):
+            calls.append("writer")
+
+    app = type(
+        "App",
+        (),
+        {
+            "extensions": {
+                "dcv_cold_fetch_pool": BrokenPool(),
+                "dcv_l2_writer": Writer(),
+            }
+        },
+    )()
+
+    shutdown_app_resources(app, wait=False)
+
+    assert calls == ["cold_fetch", "writer"]
+    assert "resource=cold_fetch_pool" in caplog.text
 
 
 def test_shutdown_continues_after_one_resource_fails(caplog):

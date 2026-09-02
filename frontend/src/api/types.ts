@@ -177,13 +177,15 @@ export interface ConnectivityBundle {
     pending_root_ids: string[];
     poll_url: string;
   } | null;
-  /** Set client-side by the decoration-revalidation poll, never by the
-   *  server. `"fresh"` — the queued refresh landed and its deltas are
-   *  merged in. `"stale"` — the poll gave up (attempt cap, `expired`, or
-   *  `unknown` ticket) and the displayed decoration values are
-   *  stale-of-unknown-age but otherwise valid. Absent until the poll
-   *  reaches a terminal state. Purely advisory: a subtle "may be stale"
-   *  indicator, not a reason to block rendering. */
+  /** `"fresh"` — decoration values are current. `"stale"` — the displayed
+   *  decoration values are stale-of-unknown-age but otherwise valid.
+   *
+   *  Written from two places, with the same meaning either way: the server
+   *  may stamp it on the bundle, and the client's decoration-revalidation
+   *  poll sets `"stale"` when it gives up (attempt cap, `expired`, or
+   *  `unknown` ticket). Absent when neither has an opinion. Purely
+   *  advisory: it drives a subtle "may be stale" indicator, never a reason
+   *  to block rendering. */
   decoration_status?: "stale" | "fresh";
   /** Set when the backend translated a stale root_id via
    *  `chunkedgraph.suggest_latest_root` because synapse queries on the

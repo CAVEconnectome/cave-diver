@@ -367,7 +367,7 @@ class NeuronQuery:
         # Wall-time the lookup so an L2 GCS read is visible per-request
         # under `soma_l2_hit` rather than disappearing into framework
         # overhead. L1 hits typically log <1ms; L2 hits log the GCS
-        # round-trip + unpickle cost.
+        # round-trip + deserialization cost.
         t0 = _time.perf_counter()
         hit_layer = bulk_cache.get_with_layer(bulk_key)
         elapsed_ms = (_time.perf_counter() - t0) * 1000.0

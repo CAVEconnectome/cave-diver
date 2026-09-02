@@ -1,16 +1,19 @@
+import logging
 import os
+import time
 from pathlib import Path
 
 from flask import Flask, send_from_directory
 from flask_cors import CORS
 
-from .auth import auth_required
+from .auth import auth_required, is_dev_bypass
 from .config import configure_app
 from .errors import register_error_handlers
 from .endpoints import api_bp
 from .json_provider import NumpyJSONProvider
 from .services.decoration import init_decoration_service
 from .services.longlived_registry import LonglivedRegistry
+from .services.observability import init_observability
 from .services.object_store import (
     build_info_store,
     build_l2_stores,
@@ -29,12 +32,24 @@ from .services.timing import init_timing
 # place so the prefix is a single source of truth.
 URL_PREFIX = "/cave-diver"
 
+SERVICE_NAME = "cave-diver"
+
+_STARTUP_LOG = logging.getLogger("cdv.startup")
+
 
 def create_app(config_overrides: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.json = NumpyJSONProvider(app)
     configure_app(app, overrides=config_overrides)
+    # First hook registered, so every later `before_request` (timing,
+    # request-state) already sees `g.request_id`, and every log record
+    # emitted from here on is structured JSON.
+    init_observability(app, service_name=SERVICE_NAME)
+    # Monotonic: `/stats` reports how long this *process* has been up, and
+    # wall-clock would jump under NTP correction.
+    app.extensions["dcv_started_at"] = time.monotonic()
     _wire_feature_tables_base_uri(app)
+    _report_startup_config(app)
     _init_deployment_config_caches(app)
     # Only install CORS when an operator explicitly listed origins.
     # `supports_credentials=True` with a permissive/vestigial origin list
@@ -69,6 +84,45 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     app.register_blueprint(api_bp, url_prefix=f"{URL_PREFIX}/api/v1")
     _register_spa(app)
     return app
+
+
+def _report_startup_config(app: Flask) -> None:
+    """Log one `startup_summary` record, then refuse to boot with no config.
+
+    Everything an operator asks in the first minute of a bad deploy —
+    which YAMLs did this pod find, is the L2 cache on, is auth bypassed,
+    how many workers — in one greppable JSON line, emitted before any
+    request can muddy the log. The `require_datastack_config` call runs
+    *after* the log line on purpose: when it raises, the line that says
+    which directories were searched is already out.
+    """
+    from .services.datastack_config import (
+        require_datastack_config,
+        startup_config_report,
+    )
+    from .. import __version__
+
+    with app.app_context():
+        report = startup_config_report()
+        bucket = app.config.get("GCS_CACHE_BUCKET")
+        _STARTUP_LOG.info(
+            "startup_summary",
+            extra={
+                "version": __version__,
+                "config": report,
+                "l2_cache": (
+                    f"gs://{bucket}/{app.config.get('GCS_CACHE_PREFIX') or ''}"
+                    if bucket
+                    else "disabled"
+                ),
+                "dev_auth_bypass": is_dev_bypass(),
+                "cors_origins": list(app.config.get("CORS_ORIGINS") or []),
+                "max_partners": app.config.get("MAX_PARTNERS"),
+                "workers": os.environ.get("CDV_WORKERS"),
+                "threads": os.environ.get("CDV_THREADS"),
+            },
+        )
+        require_datastack_config(app.config["ALLOW_EMPTY_CONFIG"])
 
 
 def _init_deployment_config_caches(app: Flask) -> None:
@@ -126,10 +180,10 @@ def _init_cold_fetch_pool(app: Flask) -> None:
     `swr.py` means N requests for the same table now share one job
     instead of each occupying a worker.
 
-    Size 8 matches the old per-request ceiling. There is no shutdown hook
-    here — `services/lifecycle.py` owns process teardown; until it drains
-    this pool, workers simply exit with the process (an abandoned cold
-    fetch costs a cache entry, nothing more).
+    Size 8 matches the old per-request ceiling. No shutdown hook here:
+    `services/lifecycle.py` owns process teardown and drops this pool
+    (`cancel_futures=True`) between the revalidators and the L2 drain. An
+    abandoned cold fetch costs a cache entry, nothing more.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -274,12 +328,12 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     # NOT GCS/L2-backed. Unlike the caches above (which mirror expensive
     # CAVE query results that have no bucket-resident source), an embedding
     # frame's source IS a static GCS parquet, co-located in-region with the
-    # server. An L2 mirror would just be a second — and, pickled, usually
-    # larger — bucket copy of an already-fast read, for the marginal gain
+    # server. An L2 mirror would just be a second — and, re-serialized,
+    # usually larger — bucket copy of an already-fast read, for the marginal gain
     # of skipping a parquet parse. So: keep the per-pod parsed-DataFrame
     # cache, skip GCS. Immutable per (cache_ds, feature_table_id,
     # parquet_uri); a repoint to a new parquet routes to a fresh entry.
-    # Entries are full pickled DataFrames (single-digit MB up to ~200MB
+    # Entries are full in-memory DataFrames (single-digit MB up to ~200MB
     # for a 500k-row embedding), so maxsize is conservative.
     app.extensions["dcv_embedding_frame_cache"] = ImmutableCache(maxsize=32)
 
@@ -375,19 +429,27 @@ def _wire_feature_tables_base_uri(app: Flask) -> None:
     `(datastack,)` because the URI is a deterministic function of
     this value + the datastack name.
 
-    Default: `<_REPO_ROOT_CONFIG>/` as a file:// URI. In Docker
-    images this resolves to /app/config/ (the bind-mount target);
-    in a source install to <repo>/config/. The directory need not
-    exist at boot — an empty / missing dir produces an empty
-    manifest, which is the correct behavior under the "no bundled
+    Default: the same repo-root config bundle the datastack YAML loader
+    searches, as a `file://` URI — resolved through
+    :func:`services.datastack_config._repo_root_config_dir`, which only
+    accepts the directory when it carries a `datastacks/` subdirectory.
+    That gate is what keeps a wheel install from pointing the feature-table
+    catalog at a stray `site-packages/config` belonging to some other
+    distribution. When the gate rejects it, fall back to the Docker
+    bind-mount target `/app/config/`, which is where a deployed image's
+    config lives even before the mount is populated.
+
+    The directory need not exist at boot — an empty / missing dir produces
+    an empty manifest, which is the correct behavior under the "no bundled
     defaults" policy. Override at deploy time for production
     (`gs://<bucket>/`) or alternate bind-mount layouts.
     """
     base_uri = os.environ.get("CDV_FEATURE_TABLES_BASE_URI")
     if not base_uri:
-        from .services.datastack_config import _REPO_ROOT_CONFIG
+        from .services.datastack_config import _repo_root_config_dir
 
-        base_uri = f"file://{_REPO_ROOT_CONFIG}/"
+        root = _repo_root_config_dir() or Path("/app/config")
+        base_uri = f"file://{root}/"
     if not base_uri.endswith("/"):
         base_uri += "/"
     app.config["FEATURE_TABLES_BASE_URI"] = base_uri

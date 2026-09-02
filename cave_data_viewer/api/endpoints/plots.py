@@ -2,7 +2,12 @@ from flask import Blueprint, jsonify, request
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import int_or_422, make_request_client_factory, raise_upstream_or_502
+from ._helpers import (
+    bind_request_context,
+    int_or_422,
+    make_request_client_factory,
+    raise_upstream_or_502,
+)
 from ..services.datastack_config import (
     aligned_volume_config_for,
     check_live_allowed,
@@ -91,6 +96,13 @@ def make_plot(ds: str, spec_name: str):
         cell_filters = _parse_cells_param(request.args.get("cells"))
     except ValueError as exc:
         raise ApiError(422, "cells_invalid", str(exc)) from exc
+
+    bind_request_context(
+        ds,
+        mat_version,
+        plot_spec=spec_name,
+        root_id=str(body["root_id"]) if body.get("root_id") is not None else None,
+    )
 
     try:
         check_live_allowed(ds, mat_version)

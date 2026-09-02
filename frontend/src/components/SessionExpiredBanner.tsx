@@ -19,11 +19,18 @@ import { subscribeApiEvents } from "../api/client";
  */
 export function SessionExpiredBanner() {
   const [status, setStatus] = useState<number | null>(null);
+  // The backend's correlation id for the failing request, when it sent
+  // one. Shown so a user reporting "it says my session expired" can quote
+  // an id that finds the exact log line.
+  const [requestId, setRequestId] = useState<string | undefined>(undefined);
 
   useEffect(
     () =>
       subscribeApiEvents((event) => {
-        if (event.kind === "auth") setStatus(event.status);
+        if (event.kind === "auth") {
+          setStatus(event.status);
+          setRequestId(event.requestId);
+        }
       }),
     [],
   );
@@ -38,6 +45,7 @@ export function SessionExpiredBanner() {
           ? "You don't have access to this dataset."
           : "Your session has expired. Sign in again."}
       </span>
+      {requestId && <span className="global-banner-request-id">Error id: {requestId}</span>}
       {!forbidden && (
         <button
           type="button"

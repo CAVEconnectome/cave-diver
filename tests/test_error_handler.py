@@ -20,11 +20,15 @@ from flask import Flask
 
 from cave_data_viewer.api.errors import ApiError, register_error_handlers
 from cave_data_viewer.api.services import upstream
+from cave_data_viewer.api.services.observability import init_observability
 
 
 @pytest.fixture()
 def boom_app():
     app = Flask(__name__)
+    # Same order as `create_app`: observability first, so the id in an
+    # error body is the same id on the `X-Request-Id` header and the log.
+    init_observability(app, service_name="test")
     register_error_handlers(app)
 
     @app.route("/boom")
@@ -63,9 +67,13 @@ def test_500_is_logged_with_the_request_id_and_traceback(boom_app, caplog, monke
     records = [r for r in caplog.records if r.name == "cdv.errors"]
     assert records, "unhandled exception produced no log record"
     record = records[0]
-    assert request_id in record.getMessage()
-    assert "/boom" in record.getMessage()
-    assert "GET" in record.getMessage()
+    # Structured record: the joining fields are attributes (rendered as
+    # top-level JSON keys by `observability.JsonFormatter`), not text
+    # interpolated into the message.
+    assert record.getMessage() == "unhandled_exception"
+    assert record.request_id == request_id
+    assert record.path == "/boom"
+    assert record.method == "GET"
     assert record.exc_info is not None
     assert "secret-host" in record.exc_text
 
@@ -89,10 +97,19 @@ def test_unwrapped_transport_failure_becomes_503(boom_app, monkeypatch):
     assert body["details"]["request_id"]
 
 
-def test_api_error_handler_is_unchanged(boom_app):
+def test_api_error_body_shape_with_request_id(boom_app):
+    """Every ApiError body carries `details.request_id` — 4xx included.
+
+    A 422 is the error a user is most likely to screenshot, and the id is
+    what joins that screenshot to the server-side log line and to the
+    `X-Request-Id` header on the same response."""
     resp = boom_app.test_client().get("/api-error")
     assert resp.status_code == 422
-    assert resp.get_json() == {
+    body = resp.get_json()
+    request_id = body["details"].pop("request_id")
+    assert request_id
+    assert resp.headers["X-Request-Id"] == request_id
+    assert body == {
         "code": "bad_input",
         "message": "nope",
         "hint": "fix it",

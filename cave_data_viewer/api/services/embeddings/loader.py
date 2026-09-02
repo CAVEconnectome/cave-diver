@@ -7,7 +7,7 @@ bit-identical to a fresh read — no TTL gating needed. The cache is
 deliberately L1-only: the source parquet already lives in a GCS bucket
 co-located in-region with the server, so a per-pod parsed-DataFrame
 cache is enough — an L2 mirror would just be a redundant second
-(pickled, usually larger) bucket copy. See ``api/__init__.py``.
+(re-serialized, usually larger) bucket copy. See ``api/__init__.py``.
 
 The loader does *no* CAVE call. The plan calls for validating that the
 parquet's cell_id namespace matches the datastack's

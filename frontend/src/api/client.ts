@@ -17,13 +17,38 @@
 
 import type { ApiError } from "./types";
 
+/** Header the backend stamps on *every* response, success or failure. */
+const REQUEST_ID_HEADER = "X-Request-Id";
+
+/**
+ * The correlation id for one request, so a user-reported failure can be
+ * grepped straight out of the backend logs.
+ *
+ * The body is preferred over the header: an error body's
+ * `details.request_id` is minted by the same handler that wrote the log
+ * line, whereas the header can in principle be rewritten by a proxy on
+ * the way back. The header is the fallback for failures with no JSON body
+ * at all (a 502 from the ingress, an HTML error page), which is exactly
+ * the case where an id is most useful.
+ */
+function readRequestId(body: ApiError | null, resp: Response): string | undefined {
+  const fromBody = body?.details?.request_id;
+  if (typeof fromBody === "string" && fromBody !== "") return fromBody;
+  const fromHeader = resp.headers?.get(REQUEST_ID_HEADER);
+  return fromHeader ? fromHeader : undefined;
+}
+
 export class ApiCallError extends Error {
   status: number;
   body: ApiError | null;
-  constructor(status: number, body: ApiError | null) {
+  /** See `readRequestId`. Undefined when neither body nor header carried
+   *  one — error surfaces must treat it as optional. */
+  requestId: string | undefined;
+  constructor(status: number, body: ApiError | null, requestId?: string) {
     super(body?.message ?? `HTTP ${status}`);
     this.status = status;
     this.body = body;
+    this.requestId = requestId;
   }
 }
 
@@ -43,8 +68,8 @@ export class ApiCallError extends Error {
  *              path costs one boolean check.
  */
 export type ApiEvent =
-  | { kind: "auth"; status: number; message: string | null }
-  | { kind: "upstream"; service: string; message: string | null }
+  | { kind: "auth"; status: number; message: string | null; requestId?: string }
+  | { kind: "upstream"; service: string; message: string | null; requestId?: string }
   | { kind: "ok" };
 
 type ApiEventListener = (event: ApiEvent) => void;
@@ -154,18 +179,25 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     } catch {
       // ignore
     }
+    const requestId = readRequestId(body, resp);
     if (resp.status === 401 || resp.status === 403) {
       notifyApiEvent({
         kind: "auth",
         status: resp.status,
         message: body?.message ?? null,
+        requestId,
       });
     } else if (body?.code === "upstream_unavailable") {
       const service =
         typeof body.details?.service === "string" ? body.details.service : "cave";
-      notifyApiEvent({ kind: "upstream", service, message: body.message ?? null });
+      notifyApiEvent({
+        kind: "upstream",
+        service,
+        message: body.message ?? null,
+        requestId,
+      });
     }
-    throw new ApiCallError(resp.status, body);
+    throw new ApiCallError(resp.status, body, requestId);
   }
   if (upstreamOutstanding) notifyApiEvent({ kind: "ok" });
   return resp.json() as Promise<T>;

@@ -141,17 +141,25 @@ def get_pca_svd(
             )
             return value
 
-    with timer("embedding_pca_build"):
-        t0 = time.perf_counter()
-        svd = build_svd(matrix)
-        build_ms = (time.perf_counter() - t0) * 1000.0
-        logger.info(
-            "built embedding_pca ds=%s ft=%s d=%d in %.1fms",
-            cache_ds, ft.id, len(svd.singular_values), build_ms,
-        )
-    if cache is not None:
-        cache.set(key, svd)
-    return svd
+    def _fit() -> EmbeddingPcaSvd:
+        with timer("embedding_pca_build"):
+            t0 = time.perf_counter()
+            svd = build_svd(matrix)
+            build_ms = (time.perf_counter() - t0) * 1000.0
+            logger.info(
+                "built embedding_pca ds=%s ft=%s d=%d in %.1fms",
+                cache_ds, ft.id, len(svd.singular_values), build_ms,
+            )
+        return svd
+
+    if cache is None:
+        return _fit()
+    # `get_or_fetch` rather than the get-then-set pair above: N concurrent
+    # requests that all miss the same key would each run the full SVD
+    # (seconds on a wide feature table), and all but one of those results
+    # is thrown away. Single-flight makes the first caller the leader and
+    # the rest wait on its result.
+    return cache.get_or_fetch(key, _fit)
 
 
 def project_pca(svd: EmbeddingPcaSvd, X: np.ndarray, k_pca: int) -> np.ndarray:

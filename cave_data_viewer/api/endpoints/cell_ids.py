@@ -4,7 +4,11 @@ from ..auth import auth_required
 from ..errors import ApiError
 from ..services.cell_id import cell_ids_to_root_ids, root_ids_to_cell_ids
 from ..services.datastack_config import check_live_allowed, load_datastack_config
-from ._helpers import raise_upstream_or_502, request_client_or_401
+from ._helpers import (
+    bind_request_context,
+    raise_upstream_or_502,
+    request_client_or_401,
+)
 
 bp = Blueprint("cell_ids", __name__, url_prefix="/datastacks")
 
@@ -45,6 +49,7 @@ def lookup(ds: str):
     _check_id_count("root_ids", root_ids)
 
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version)
     try:
         check_live_allowed(ds, mat_version)
     except ValueError as exc:

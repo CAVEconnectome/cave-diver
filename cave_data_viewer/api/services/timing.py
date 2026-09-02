@@ -25,12 +25,14 @@ The Flask `before_request` hook initializes a per-request stages dict on
 services directly) the timer is a no-op — it doesn't error, just doesn't
 record. That keeps tests free of Flask scaffolding.
 
-Logger name: `cdv.timing`. Configured at INFO with its own StreamHandler
-so the timing line is greppable independently of Flask's request log.
-Production deployments can override with their own `dictConfig`.
+Logger name: `cdv.timing`. Configured at INFO and left propagating to the
+root logger, where `services/observability.py` installs the JSON
+formatter — so the timing payload's fields land as *top-level* JSON keys
+(`total_ms`, `stages`, `datastack`, `request_id`, ...) rather than as a
+JSON string nested inside `message`. Production deployments can override
+with their own `dictConfig`.
 """
 
-import json
 import logging
 import time
 from contextlib import contextmanager
@@ -88,7 +90,7 @@ def _classify_cave_ms(stages: dict) -> float:
 
 def _classify_cache_l2_ms(stages: dict) -> float:
     """Sum every stage value tagged `*_l2_hit*` — wall-time spent on
-    GCS L2 cache reads (including the unpickle / promote-to-L1 path).
+    GCS L2 cache reads (including the deserialize / promote-to-L1 path).
     Surfaced as its own rollup so a slow request that's actually waiting
     on cold-pod L2 promotion doesn't get misread as CAVE-bound.
 
@@ -192,21 +194,17 @@ def current_stages() -> dict | None:
 
 
 def _configure_logger() -> None:
-    """Idempotent logger setup. Always sets level + propagation (so a host
-    that attaches its own handler before `init_timing` still gets INFO
-    lines through). Only the default StreamHandler is conditional —
-    skipped when the host has already attached one to avoid double output.
+    """Idempotent logger setup: level INFO, propagating to the root.
+
+    This logger deliberately owns no handler. `services/observability.py`
+    installs a single JSON handler on the root logger, and the timing line
+    must go through it — that is what turns the timing payload into
+    top-level JSON fields carrying the request id and the request's
+    `log_context`. A private StreamHandler here would emit a second,
+    unstructured copy of every timing line.
     """
     logger.setLevel(logging.INFO)
-    logger.propagate = False
-    if logger.handlers:
-        return
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s %(name)s %(message)s",
-        datefmt="%H:%M:%S",
-    ))
-    logger.addHandler(handler)
+    logger.propagate = True
 
 
 def init_timing(app) -> None:
@@ -246,9 +244,13 @@ def init_timing(app) -> None:
         cave_ms = _classify_cave_ms(stages)
         cache_l2_ms = _classify_cache_l2_ms(stages)
         processing_ms = round(max(total_ms - cave_ms - cache_l2_ms, 0), 2)
-        # Single JSON payload — easy to grep, easy to parse for charting
-        # later. Path includes the query string-less URL; methods + status
-        # round out the surface.
+        # Emitted via `extra=` so every field is a top-level key on the
+        # JSON record (`stages` lands as a nested object, queryable in
+        # Cloud Logging as `jsonPayload.stages.synapse_query_post`).
+        # `request_id` and the request's `log_context` fields — datastack,
+        # mat_version, root_id, user_id, ticket_minted — are injected by
+        # `observability.RequestContextFilter`, so one timing line answers
+        # both "how long" and "for whom, on what".
         payload = {
             "endpoint": request.path,
             "method": request.method,
@@ -259,5 +261,5 @@ def init_timing(app) -> None:
             "processing_ms": processing_ms,
             "stages": stages,
         }
-        logger.info("request_timing %s", json.dumps(payload, default=str))
+        logger.info("request_timing", extra=payload)
         return response

@@ -6,7 +6,11 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ..auth import auth_required
 from ..errors import ApiError
-from ._helpers import make_request_client_factory, raise_upstream_or_502
+from ._helpers import (
+    bind_request_context,
+    make_request_client_factory,
+    raise_upstream_or_502,
+)
 from ..services.cache_accessors import get_table_meta_cache
 from ..services.datastack_config import (
     aligned_volume_config_for,
@@ -216,6 +220,7 @@ def connectivity(ds: str, root_id: int):
     body = request.get_json(silent=True) or {}
     include = body.get("include")
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version, root_id=str(root_id))
 
     try:
         check_live_allowed(ds, mat_version)

@@ -22,12 +22,20 @@ import { subscribeApiEvents } from "../api/client";
 export function UpstreamUnavailableBanner() {
   const queryClient = useQueryClient();
   const [service, setService] = useState<string | null>(null);
+  // Correlation id of the 503, when the backend sent one — quoting it in a
+  // bug report pins down which upstream call failed.
+  const [requestId, setRequestId] = useState<string | undefined>(undefined);
 
   useEffect(
     () =>
       subscribeApiEvents((event) => {
-        if (event.kind === "upstream") setService(event.service);
-        else if (event.kind === "ok") setService(null);
+        if (event.kind === "upstream") {
+          setService(event.service);
+          setRequestId(event.requestId);
+        } else if (event.kind === "ok") {
+          setService(null);
+          setRequestId(undefined);
+        }
       }),
     [],
   );
@@ -41,6 +49,7 @@ export function UpstreamUnavailableBanner() {
           ? "The cache service is currently unreachable."
           : "CAVE is currently unreachable. Try again shortly."}
       </span>
+      {requestId && <span className="global-banner-request-id">Error id: {requestId}</span>}
       <button
         type="button"
         className="global-banner-action"

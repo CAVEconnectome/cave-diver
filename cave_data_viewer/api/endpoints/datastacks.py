@@ -6,6 +6,7 @@ from flask import Blueprint, current_app, jsonify, request
 from ..auth import auth_required
 from ..errors import ApiError
 from ._helpers import (
+    bind_request_context,
     mat_version_arg_or_422,
     raise_upstream_or_502,
     request_client_or_401,
@@ -41,6 +42,7 @@ def list_datastacks():
 @auth_required
 def info(ds: str):
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version)
     client = request_client_or_401(ds, mat_version)
     # 24h cache covers all the fields below; a warm pod serves /info
     # without an info-service round-trip. None if CAVE's info service
@@ -70,6 +72,7 @@ def info(ds: str):
 @bp.route("/<ds>/versions")
 @auth_required
 def versions(ds: str):
+    bind_request_context(ds)
     cache = get_table_meta_cache()
     cache_key = hashkey("versions", ds)
     hit = cache.get(cache_key)
@@ -160,6 +163,7 @@ def tables(ds: str):
     # int / "live" / None tri-state or a 422 `invalid_mat_version`.
     mv_raw = mat_version_arg_or_422()
     live_mode = is_live(mv_raw)
+    bind_request_context(ds, mv_raw)
     # Cache key uses the literal request mode ("live" or the integer version)
     # so live and v<N> stay separate cache entries — the response payload
     # mirrors the requested `mat_version` field and we don't want one to
@@ -303,6 +307,7 @@ def table_values(ds: str, table: str):
     substitution is honest — same trade-off as the table-listing endpoint).
     """
     mv_raw = request.args.get("mat_version") or None
+    bind_request_context(ds, mv_raw, table=table)
     live_mode = is_live(mv_raw)
     client = request_client_or_401(ds, mv_raw)
     if live_mode:

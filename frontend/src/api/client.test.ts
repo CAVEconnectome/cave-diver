@@ -25,11 +25,21 @@ import {
   type ApiEvent,
 } from "./client";
 
-function jsonResponse(status: number, body: unknown): Response {
+/** `headers` mirrors the real `Response.headers` closely enough for the
+ *  request-id lookup: case-insensitive `get`, `null` when absent. */
+function jsonResponse(
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Response {
+  const lower = new Map(
+    Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]),
+  );
   return {
     ok: status >= 200 && status < 300,
     status,
     json: async () => body,
+    headers: { get: (name: string) => lower.get(name.toLowerCase()) ?? null },
   } as Response;
 }
 
@@ -63,6 +73,109 @@ describe("apiFetch request shape", () => {
     const [, init] = fetchMock.mock.calls[0];
     expect(init.headers["X-Requested-With"]).toBe("XMLHttpRequest");
     expect(init.headers["Content-Type"]).toBe("application/json");
+  });
+});
+
+describe("ApiCallError.requestId", () => {
+  // The whole point of the id is that a user can read it off the screen
+  // and an operator can grep it. If `apiFetch` stops attaching it, every
+  // error surface silently loses its only handle on the failing request.
+  async function failWith(
+    status: number,
+    body: unknown,
+    headers?: Record<string, string>,
+  ): Promise<ApiCallError> {
+    fetchMock.mockResolvedValue(jsonResponse(status, body, headers));
+    try {
+      await apiFetch("/api/v1/thing");
+    } catch (e) {
+      return e as ApiCallError;
+    }
+    throw new Error("expected apiFetch to reject");
+  }
+
+  it("reads the id from the error body's details", async () => {
+    const err = await failWith(500, {
+      code: "internal",
+      message: "boom",
+      details: { request_id: "req-body-1" },
+    });
+    expect(err.requestId).toBe("req-body-1");
+  });
+
+  it("falls back to the X-Request-Id header when the body has none", async () => {
+    const err = await failWith(
+      503,
+      { code: "upstream_unavailable", message: "down", details: { service: "cave" } },
+      { "X-Request-Id": "req-header-1" },
+    );
+    expect(err.requestId).toBe("req-header-1");
+  });
+
+  it("uses the header when there is no JSON body at all", async () => {
+    // The ingress-returns-HTML case: `resp.json()` throws, so the header is
+    // the only id available — and the case where an id helps most.
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 502,
+      json: async () => {
+        throw new SyntaxError("Unexpected token <");
+      },
+      headers: { get: () => "req-header-2" },
+    } as unknown as Response);
+
+    await expect(apiFetch("/x")).rejects.toMatchObject({ requestId: "req-header-2" });
+  });
+
+  it("prefers the body id over the header", async () => {
+    // The body id is minted by the handler that wrote the log line; a
+    // proxy can rewrite the header on the way back.
+    const err = await failWith(
+      500,
+      { code: "internal", message: "boom", details: { request_id: "req-body-2" } },
+      { "X-Request-Id": "req-header-3" },
+    );
+    expect(err.requestId).toBe("req-body-2");
+  });
+
+  it("is undefined when neither body nor header carries one", async () => {
+    const err = await failWith(422, { code: "bad_request", message: "no" });
+    expect(err.requestId).toBeUndefined();
+  });
+
+  it("ignores a non-string or empty request_id in the body", async () => {
+    expect(
+      (await failWith(500, { code: "internal", message: "b", details: { request_id: 7 } }))
+        .requestId,
+    ).toBeUndefined();
+    expect(
+      (await failWith(500, {
+        code: "internal",
+        message: "b",
+        details: { request_id: "" },
+      })).requestId,
+    ).toBeUndefined();
+  });
+
+  it("carries the id onto the auth and upstream connection events", async () => {
+    // The global banners render the id, and they only ever see the event —
+    // never the ApiCallError.
+    const seen: ApiEvent[] = [];
+    subscribeApiEvents((e) => seen.push(e));
+
+    await failWith(
+      401,
+      { code: "unauthorized", message: "expired" },
+      { "X-Request-Id": "req-auth" },
+    );
+    await failWith(503, {
+      code: "upstream_unavailable",
+      message: "down",
+      details: { service: "cave", request_id: "req-upstream" },
+    });
+
+    expect(seen[0]).toMatchObject({ kind: "auth", requestId: "req-auth" });
+    expect(seen[1]).toMatchObject({ kind: "upstream", requestId: "req-upstream" });
   });
 });
 

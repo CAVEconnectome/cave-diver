@@ -4,7 +4,7 @@ import pandas as pd
 from flask import Blueprint, jsonify, request
 
 from ..auth import auth_required
-from ._helpers import int_arg_or_422, request_client_or_401
+from ._helpers import bind_request_context, int_arg_or_422, request_client_or_401
 from ..errors import ApiError
 from ..services.datastack_config import cached_datastack_info, latest_valid_mat_version
 from ..services.keys import is_live
@@ -89,6 +89,7 @@ def rows(ds: str, table: str):
     is_view = is_view_raw.lower() in {"1", "true", "yes"} if is_view_raw is not None else None
 
     mat_version = args.get("mat_version") or None
+    bind_request_context(ds, mat_version, table=table)
 
     # Parsed before the CAVE client is built: a malformed filter name is a
     # 422 and must not first cost an auth round-trip (same convention as

@@ -649,6 +649,13 @@ h1, h2, h3, h4, h5, h6 {
   color: var(--warn);
   border: 1px solid #f0d784;
 }
+/* The refresh never landed. Same warn palette as `pending` but without the
+   spinner — nothing is in flight any more; it's an advisory, not progress. */
+.reval-badge.stale {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid #f0d784;
+}
 .reval-badge.done {
   color: var(--ok);
   background: var(--ok-bg);
@@ -6292,6 +6299,14 @@ details.tour-section > summary > h4 {
 }
 .global-banner-text {
   font-weight: var(--fw-label);
+}
+/* Backend correlation id for the failing request. Deliberately quiet —
+   it's for quoting in a bug report, not for reading. Monospace because
+   it gets transcribed by hand. */
+.global-banner-request-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.75;
 }
 .global-banner-action {
   background: var(--panel);
