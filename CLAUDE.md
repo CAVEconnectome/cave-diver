@@ -208,6 +208,16 @@ Services in `api/services/` are the orchestration layer: `neuron.py` builds the 
 
 ### Caching strategy (`api/caches.py` + `services/swr.py`)
 
+- **One memory budget across every L1 cache** (`MemoryBudget` in
+  `services/swr.py`, `CDV_CACHE_MEMORY_BUDGET_MB`, default 1024). Each cache
+  keeps its entry-count bound, but entries range from bytes to hundreds of
+  MB, so the byte limit is what bounds a pod. Over the limit the globally
+  least-recently-used entry is evicted, from whichever cache holds it. L1 is
+  a front for GCS and CAVE, not the store of record. Sizes are estimates
+  (large containers are sampled). Lock order is budget → cache, never the
+  reverse: a cache releases its own lock before calling `enforce`. New
+  caches get this for free by using `SwrCache` / `ImmutableCache` or their
+  layered forms; a raw `LRUCache`/`TTLCache` is outside the budget.
 - Stale-while-revalidate cache keyed by `(ds, mat_version, table)` for decoration data; the API returns stale data immediately + a poll ticket, the SPA polls `/decorations/poll` until fresh.
 - Two ticket-readiness invariants worth remembering: (1) **freshness ≠ readiness** — readiness is a timestamp comparison against *what this request served* (`fetched_at > served_fetched_at`), never `freshness == "fresh"` and never a mint-time watermark; a refresh that lands before the ticket is minted (including one an earlier request started, which `RevalidationExecutor.submit` dedups against) must still count as ready. (2) revalidation closures must default-arg-capture all variables they reference, otherwise the cache reassign in the outer scope poisons every in-flight closure (this is the late-binding bug from phase c).
 - Poll statuses are `ready` / `in_flight` / `expired` (ticket exists, its refresh never landed inside the deadline) / `unknown` (no such ticket on this pod). Poll reads **L1 only** — it must never turn into a synchronous GCS read — and tickets store a per-root digest of what was served, not the served rows. The SPA polls on a capped backoff and, on any non-`ready` terminal state, marks the bundle `decoration_status: "stale"` *without* invalidating; invalidating there is an amplification loop.

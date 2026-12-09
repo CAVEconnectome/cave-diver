@@ -2,7 +2,7 @@
 
 Two things worth locking down: that the sweep over `app.extensions` finds
 every cache (a new `dcv_*_cache` extension should appear without anyone
-touching the endpoint), and that every cache renders with the same nine
+touching the endpoint), and that every cache renders with the same eleven
 keys — a stats page that has to branch per cache kind is a stats page
 nobody reads.
 """
@@ -12,6 +12,8 @@ from __future__ import annotations
 CACHE_STAT_KEYS = {
     "entries",
     "maxsize",
+    "bytes",
+    "budget_evictions",
     "hits_l1",
     "hits_l2",
     "misses",
@@ -37,7 +39,7 @@ def test_stats_shape(client):
     assert body["cold_fetch_pool"]["max_workers"] == 8
 
 
-def test_every_cache_reports_the_same_nine_counters(client):
+def test_every_cache_reports_the_same_counters(client):
     caches = client.get("/cave-diver/api/v1/stats").get_json()["caches"]
     for name, stats in caches.items():
         assert set(stats) == CACHE_STAT_KEYS, name
