@@ -343,3 +343,12 @@ Driven by `bump-my-version` (`uv run bump-my-version`); `pyproject.toml` is the 
 ```bash
 uv run bump-my-version bump patch   # or minor / major; tags + commits
 ```
+
+**Image release.** Pushing the `v<version>` tag is what builds the image:
+a Google Cloud Build trigger runs `cloudbuild.yaml` and pushes
+`caveconnectome/cave-diver:v<version>` to Docker Hub — the same
+arrangement as the other CAVE services (modelled on MaterializationEngine).
+Docker Hub credentials live in Secret Manager in the build project; there
+is no GitHub Actions image workflow and no registry secret in this repo.
+`bump-my-version` only tags locally, so `git push --follow-tags` is the
+release step.
