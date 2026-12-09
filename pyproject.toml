@@ -90,6 +90,9 @@ allow_dirty = false
 commit = true
 message = "v{new_version}"
 commit_args = ""
+# uv.lock records this project's own version; re-lock so the bump commit
+# keeps it in step (otherwise the next `uv run` rewrites the lockfile).
+pre_commit_hooks = ["uv lock", "git add uv.lock"]
 
 [[tool.bumpversion.files]]
 filename = "pyproject.toml"
