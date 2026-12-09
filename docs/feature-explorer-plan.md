@@ -292,7 +292,7 @@ New entries in `api/caches.py`, initialized in `_init_l2_immutable_caches()` in 
 | `dcv_embedding_frame_cache` | LayeredSwrCache, L1 (small LRU, ~32) + L2 GCS (`embeddings_frames/` partition, immutable) | `(cache_ds, embedding_id, parquet_uri)` | Full `pd.DataFrame` after parquet read. Immutable — `parquet_uri` change = new cache entry. |
 | `dcv_embedding_index_cache` | SwrCache, **L1 only** | `(cache_ds, embedding_id, feature_columns_digest)` | `EmbeddingIndex` (scaler + KDTree). Rebuild from frame on cold pod — KDTree isn't worth serializing. |
 
-Lifecycle: embedding parquets sit under a separate GCS prefix (e.g. `embeddings/`) **outside** the 7-day lifecycle rule used for the regular L2 partitions — they're long-lived inputs, not cache outputs. The L2 frame cache reads them and writes a pickled copy back into the regular cache prefix where lifecycle applies.
+Lifecycle: embedding parquets sit under a separate GCS prefix (e.g. `embeddings/`) **outside** the 7-day lifecycle rule used for the regular L2 partitions — they're long-lived inputs, not cache outputs. The L2 frame cache reads them and writes a serialized copy back into the regular cache prefix where lifecycle applies.
 
 ### CAVE client interaction
 

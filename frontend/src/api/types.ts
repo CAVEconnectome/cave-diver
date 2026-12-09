@@ -82,6 +82,57 @@ export interface TableUniqueValuesResponse {
   values: Record<string, string[]>;
 }
 
+/** Per-attached-table merge outcome.
+ *
+ *  `rows_matched` / `rows_unmatched` are the join-coverage disclosure:
+ *  without them a blank merged cell is ambiguous between "this root has no
+ *  record in that table" and "this root isn't in this materialization." */
+export interface DecorationTableStatus {
+  name: string;
+  status: "fresh" | "stale" | "unavailable";
+  columns: string[];
+  rows_matched?: number;
+  rows_unmatched?: number;
+  /** Rows **in this view** whose root has several conflicting entries in
+   *  the attached table, so no single value can be shown. They merge to a
+   *  blank cell, and without this count a blank is indistinguishable from
+   *  "this cell genuinely has no annotation" — different facts, same
+   *  symptom, different remedies. Included in `rows_unmatched`. */
+  rows_ambiguous?: number;
+  /** A few offending root ids from this view, for an "e.g. …". */
+  ambiguous_sample?: string[];
+  /** The same defect measured over the whole attached table, for auditing
+   *  the table rather than this view. Usually much larger. */
+  ambiguous_roots_in_table?: number;
+}
+
+/** Decoration-merge report, present only when `?dec=` was non-empty. */
+/** One merged-column predicate, echoed back as applied. */
+export interface DecorationFilter {
+  table: string;
+  column: string;
+  op: string;
+  value: string | null;
+}
+
+export interface TableRowsDecorations {
+  /** The base-table root_id column the snapshots were joined on. */
+  join_column: string;
+  /** Dtype of that column. A float dtype means root ids past 2^53 were
+   *  already lossy upstream — surfaced, not fixable here. */
+  join_column_dtype: string;
+  /** Concrete materialization the snapshots came from. In live mode this is
+   *  the substituted latest version, so merged values can lag a very
+   *  recent edit; `rows_unmatched` is the companion signal. */
+  mat_version_used: number | string;
+  /** Rollup: `degraded` if any table failed to load, else `stale` if any is
+   *  stale, else `fresh`. */
+  status: "fresh" | "stale" | "degraded";
+  tables: DecorationTableStatus[];
+  /** The predicates that actually ran (disabled `~` clauses excluded). */
+  filters?: DecorationFilter[];
+}
+
 export interface TableRowsResponse {
   datastack: string;
   table: string;
@@ -89,13 +140,30 @@ export interface TableRowsResponse {
   offset: number;
   limit: number;
   filters: Record<string, unknown>;
+  /** Rows the base (SQL-side) query returned, before any merge. This is what
+   *  `limit_hit` is computed from, and it stays the honest denominator once
+   *  post-merge filtering is applied. */
+  scanned_count?: number;
   row_count: number;
-  /** True when the response was capped at `limit` and matching rows beyond
-   *  the cap may exist. The SPA flips into "server mode" filter dispatch
-   *  on this signal and shows a partial-results disclosure. */
+  /** True when the base scan was capped at `limit` and matching rows beyond
+   *  the cap may exist. Derived server-side from `scanned_count >= limit`,
+   *  NOT from `row_count` — a merged-column predicate runs after the cap,
+   *  so `row_count` would read as "complete" over a truncated scan. The SPA
+   *  flips into "server mode" filter dispatch on this signal and shows a
+   *  partial-results disclosure. */
   limit_hit: boolean;
+  /** True when at least one merged-column predicate (`?dec_filter=`) ran.
+   *  With this set, `row_count` is not even a lower bound on the base
+   *  filter's total matches — see `completenessFor`. */
+  post_merge_filtered?: boolean;
   columns: string[];
   rows: Record<string, unknown>[];
+  /** Groups for the attached tables' columns only — base-table columns are
+   *  bucketed client-side by `columnOrder.ts`. */
+  column_groups?: ColumnGroup[];
+  decorations?: TableRowsDecorations;
+  decoration_revalidation?: DecorationRevalidation | null;
+  decoration_status?: "stale" | "fresh";
 }
 
 // Note on root_id: int64 CAVE root ids exceed JS Number precision (float64,
@@ -151,6 +219,34 @@ export interface ColumnGroup {
   columns: string[];
 }
 
+/** SWR revalidation ticket. The server served stale decoration values and
+ *  queued a background refresh; the SPA polls `poll_url` until the refresh
+ *  lands, then merges the deltas in place.
+ *
+ *  Emitted by `/connectivity` and by the table browser's `/rows` when
+ *  merged-column filtering is inactive — under an active post-merge filter
+ *  a delta can flip a filtered value such that a served row no longer
+ *  matches, and a row that now matches was never sent, so the server
+ *  declines to mint a ticket and reports `decoration_status: "stale"`
+ *  instead. */
+export interface DecorationRevalidation {
+  ticket_id: string;
+  pending_root_ids: string[];
+  poll_url: string;
+}
+
+/** Payload shape the decoration-revalidation poll can operate on. Both the
+ *  connectivity bundle and the table-rows response satisfy it.
+ *
+ *  `decoration_revalidation` tolerates `undefined` as well as `null`: the
+ *  connectivity bundle always carries the field, but `/rows` omits it
+ *  entirely when no tables are attached (there is nothing to revalidate).
+ *  Both mean "no ticket". */
+export interface DecorationRevalidatable {
+  decoration_revalidation?: DecorationRevalidation | null;
+  decoration_status?: "stale" | "fresh";
+}
+
 export interface ConnectivityBundle {
   datastack: string;
   root_id: string;
@@ -172,11 +268,17 @@ export interface ConnectivityBundle {
     synapse_table: string;
   };
   column_groups: ColumnGroup[];
-  decoration_revalidation: {
-    ticket_id: string;
-    pending_root_ids: string[];
-    poll_url: string;
-  } | null;
+  decoration_revalidation: DecorationRevalidation | null;
+  /** `"fresh"` — decoration values are current. `"stale"` — the displayed
+   *  decoration values are stale-of-unknown-age but otherwise valid.
+   *
+   *  Written from two places, with the same meaning either way: the server
+   *  may stamp it on the bundle, and the client's decoration-revalidation
+   *  poll sets `"stale"` when it gives up (attempt cap, `expired`, or
+   *  `unknown` ticket). Absent when neither has an opinion. Purely
+   *  advisory: it drives a subtle "may be stale" indicator, never a reason
+   *  to block rendering. */
+  decoration_status?: "stale" | "fresh";
   /** Set when the backend translated a stale root_id via
    *  `chunkedgraph.suggest_latest_root` because synapse queries on the
    *  original root returned empty. Both directions empty is a strong
@@ -198,6 +300,19 @@ export interface ConnectivityBundle {
    *  of `soma_depth` plumbs through here. Always present; an empty-
    *  shape object for null-provider datastacks. */
   spatial_meta: SpatialMeta;
+  /** Set when the backend capped the partner lists. `max_partners` is
+   *  the per-direction cap applied (partners are kept in descending
+   *  synapse-count order, so what survives is the top of each list) and
+   *  the two flags say which direction actually hit it. Absent when no
+   *  cap was configured or none was reached — the SPA treats absence as
+   *  "everything is here". Counting how many were dropped needs
+   *  `summary.num_partners_in` / `_out`, which are the pre-cap totals
+   *  when the backend can supply them and null otherwise. */
+  partner_cap?: {
+    max_partners: number;
+    truncated_in: boolean;
+    truncated_out: boolean;
+  };
   /** Per-cell summary visualizations emitted by the spatial provider.
    *  Empty list when the provider has no panels for this cell (e.g.
    *  cortex with no synapses, or a null provider). The SPA dispatches
@@ -258,6 +373,13 @@ export interface SynapseDepthProfileData {
 export interface LinkResponse {
   url: string;
   shortened: boolean;
+  /** Set when the backend had to down-sample the synapse annotations to
+   *  keep the Neuroglancer state under its size limit. The link still
+   *  works, but the synapse layer shows a sample rather than every
+   *  annotation — worth telling the user before they read a density off
+   *  it. `annotations_total` is the pre-sample count. */
+  annotations_truncated?: boolean;
+  annotations_total?: number;
 }
 
 /**
@@ -365,7 +487,7 @@ export interface ExamplesListResponse {
 
 /** Discriminator value for the Recipe union. New kinds get added here
  *  alongside the backend `ALLOWED_KINDS` in services/recipes.py. */
-export type RecipeKind = "connectivity" | "explorer";
+export type RecipeKind = "connectivity" | "explorer" | "tables";
 
 /** Connectivity-shape recipe — the original /neuron overlay. */
 export interface ConnectivityRecipe extends TourBase {
@@ -422,9 +544,52 @@ export interface ExplorerRecipe {
   saved_at?: string;
 }
 
+/** `/tables/:name` view state captured for save/restore. Mirrors the
+ *  backend `TablesState` in `services/datastack_config.py`; the
+ *  `TABLES_FIELDS` descriptor table in `tours/adapters/tablesAdapter.ts`
+ *  is the source of truth for how each field maps onto the URL. */
+export interface TablesState {
+  /** Base table or view. A PATH SEGMENT (`/tables/<table>`), not a query
+   *  param — so it is part of the recipe's identity rather than its
+   *  overlay, and it is required. */
+  table: string;
+  /** Attached decoration tables (`?dec=`). Shared key and encoding with
+   *  /neuron and /explore. */
+  decoration_tables?: string[];
+  /** Merged-column predicates (`?dec_filter=`) in the shared
+   *  `<table>.<col>:<op>:<val>` clause grammar. Applied server-side after
+   *  the merge — distinct from `filters`, which are base-table columns
+   *  pushed to CAVE before the row cap. */
+  dec_filter?: string | null;
+  /** Base-table filters as raw URL grammar entries
+   *  (`<col>=<value>`, `<col>__gte=<value>`), mirroring
+   *  `ConnectivityRecipe.cells` being a raw URL value. Stored de-prefixed:
+   *  the `f_` prefix is a URL detail, re-added on apply. */
+  filters?: string[];
+  /** `<col>:asc|desc` entries (`?sort=`). Client-side sort over the
+   *  loaded slice — `TableQuery` has no ORDER BY. */
+  sort?: string[];
+  /** Collapsed header groups (`?coll=`): bucket names and attached-table
+   *  names. */
+  coll?: string[];
+  /** Row cap (`?limit=`). */
+  limit?: number | null;
+}
+
+export interface TablesRecipe {
+  id: string;
+  title: string;
+  description?: string | null;
+  kind: "tables";
+  tables: TablesState;
+  version?: number;
+  tags?: string[];
+  saved_at?: string;
+}
+
 /** Discriminated union over `kind`. All recipe consumers dispatch on
  *  `recipe.kind` to pick the right adapter (see tours/adapters/). */
-export type Recipe = ConnectivityRecipe | ExplorerRecipe;
+export type Recipe = ConnectivityRecipe | ExplorerRecipe | TablesRecipe;
 
 export interface ToursResponse {
   datastack: string;
@@ -727,12 +892,14 @@ export interface EmbeddingSizeBlock {
 /** Scatter (universe) payload for one embedding view. */
 export interface EmbeddingScatterResponse {
   cell_ids: string[];
-  /** Parallel per-row datastack tag. Single-ds manifests emit a uniform
-   *  array (every value equals the request's ds); multi-ds manifests
-   *  (phase 2) diverge per row. The SPA reads this when routing
-   *  cross-nav or coloring by source dataset; phase-1 readers can ignore
-   *  it since every entry equals the workspace's active ds. */
-  source_ds?: string[];
+  /** Per-row datastack tag, dictionary-encoded: `source_ds_values` is
+   *  the distinct set and `source_ds_codes[i]` indexes into it for row
+   *  `i`. Single-ds manifests therefore ship one string plus a run of
+   *  zeros instead of one string per cell; multi-ds manifests (phase 2)
+   *  carry several. Read this when routing cross-nav or coloring by
+   *  source dataset. */
+  source_ds_values?: string[];
+  source_ds_codes?: number[];
   /** Per-point x and y values. Nullable because a parquet column
    *  (e.g. a subset-embedding axis) may be null for cells outside the
    *  subset; the scatter drops those points. */

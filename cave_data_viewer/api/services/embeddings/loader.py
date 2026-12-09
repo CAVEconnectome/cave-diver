@@ -7,7 +7,7 @@ bit-identical to a fresh read — no TTL gating needed. The cache is
 deliberately L1-only: the source parquet already lives in a GCS bucket
 co-located in-region with the server, so a per-pod parsed-DataFrame
 cache is enough — an L2 mirror would just be a redundant second
-(pickled, usually larger) bucket copy. See ``api/__init__.py``.
+(re-serialized, usually larger) bucket copy. See ``api/__init__.py``.
 
 The loader does *no* CAVE call. The plan calls for validating that the
 parquet's cell_id namespace matches the datastack's
@@ -35,7 +35,7 @@ import time
 import pandas as pd
 
 from .manifest import FeatureTableSpec
-from .uri import fetch_bytes, local_path_for
+from ..uri import fetch_bytes, local_path_for
 
 logger = logging.getLogger(__name__)
 
@@ -82,25 +82,26 @@ def load_feature_table_frame(
     key = embedding_frame_cache_key(cache_ds or datastack, ft.id, ft.source.uri)
     cache_ds = cache_ds or datastack
 
-    cache = get_embedding_frame_cache()
-    if cache is not None:
-        t0 = time.perf_counter()
-        hit = cache.get(key)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if hit is not None:
-            value, _freshness = hit
-            logger.debug(
-                "feature_table_frame cache hit ds=%s ft=%s in %.1fms",
-                cache_ds, ft.id, elapsed_ms,
-            )
-            return value
+    def _load() -> pd.DataFrame:
+        df = _read_parquet(ft.source.uri)
+        _validate_frame(df, ft)
+        return _ensure_source_ds(df, datastack)
 
-    df = _read_parquet(ft.source.uri)
-    _validate_frame(df, ft)
-    df = _ensure_source_ds(df, datastack)
-    if cache is not None:
-        cache.set(key, df)
-    return df
+    cache = get_embedding_frame_cache()
+    if cache is None:
+        return _load()
+
+    # Single-flighted: parsing a ~500MB parquet is both slow and a memory
+    # spike, so N concurrent cold requests must not each hold their own
+    # copy of the frame mid-parse.
+    t0 = time.perf_counter()
+    value, layer = cache.get_or_fetch_with_layer(key, _load)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    logger.debug(
+        "feature_table_frame %s ds=%s ft=%s in %.1fms",
+        layer, cache_ds, ft.id, elapsed_ms,
+    )
+    return value
 
 
 SOURCE_DS_COLUMN: str = "source_ds"

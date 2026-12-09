@@ -7,7 +7,7 @@ the standard `ApiError` machinery — uniform across the API.
 Auth model:
 - `/me/recipes/config` is unauth so the SPA can probe it before any
   cookie exists. It only reports availability; no per-user data leaks.
-- All other routes require `@auth_required` AND a real (non-anonymous)
+- All other routes require `@datastack_view_required` AND a real (non-anonymous)
   user id. Anonymous (`auth_user.id == 0`) is rejected with 401.
 
 Body bounds (defense against DoS / quota abuse, not schema validation —
@@ -23,9 +23,11 @@ from flask import Blueprint, Response, current_app, jsonify, request
 
 import yaml
 
-from ..auth import auth_required, current_user_id, is_dev_bypass
+from ..auth import current_user_id, datastack_view_required, is_dev_bypass
 from ..errors import ApiError
 from ..services import recipes as recipes_svc
+from ..services.blob_store import BlobStoreError
+from ..services.upstream import raise_upstream_or_502
 from ..services.datastack_config import list_configured_datastacks
 
 bp = Blueprint("recipes", __name__, url_prefix="/me/recipes")
@@ -55,11 +57,12 @@ def _resolve_user() -> int:
         raise ApiError(401, "auth_required", str(exc)) from exc
 
 
-def _resolve_store() -> "recipes_svc.GcsObjectStore":
+def _resolve_store() -> "recipes_svc.DocumentObjectStore":
     store = current_app.extensions.get("dcv_userdata_store")
     if store is None:
         raise ApiError(
-            503, "recipes_unavailable",
+            503,
+            "recipes_unavailable",
             "user-recipe storage is not configured on this server",
             hint="set CDV_GCS_CACHE_BUCKET to enable cross-device recipes",
         )
@@ -68,14 +71,16 @@ def _resolve_store() -> "recipes_svc.GcsObjectStore":
 
 def _check_datastack(ds: str) -> None:
     if ds not in list_configured_datastacks():
-        raise ApiError(400, "unknown_datastack",
-                       f"datastack {ds!r} has no config YAML on this server")
+        raise ApiError(
+            400,
+            "unknown_datastack",
+            f"datastack {ds!r} has no config YAML on this server",
+        )
 
 
 def _yaml_response(value: dict | list, status: int = 200) -> Response:
     body = yaml.safe_dump(value, sort_keys=False, default_flow_style=False)
-    resp = current_app.response_class(body, status=status,
-                                      mimetype="application/yaml")
+    resp = current_app.response_class(body, status=status, mimetype="application/yaml")
     return resp
 
 
@@ -96,7 +101,7 @@ def config():
 
 
 @bp.route("/<ds>", methods=["GET"])
-@auth_required
+@datastack_view_required
 def list_for_ds(ds: str):
     """Return all of the calling user's recipes for `ds` as a YAML
     document with a top-level `recipes:` list (mirrors operator-config
@@ -111,12 +116,19 @@ def list_for_ds(ds: str):
     _check_datastack(ds)
     user_id = _resolve_user()
     store = _resolve_store()
-    items, invalid_count = recipes_svc.list_recipes(store, user_id, ds)
+    try:
+        items, invalid_count = recipes_svc.list_recipes(store, user_id, ds)
+    except BlobStoreError as exc:
+        raise ApiError(
+            503,
+            "recipe_storage_unavailable",
+            "user-recipe storage is temporarily unavailable",
+        ) from exc
     return _yaml_response({"recipes": items, "invalid_count": invalid_count})
 
 
 @bp.route("/<ds>/<recipe_id>", methods=["PUT"])
-@auth_required
+@datastack_view_required
 def put(ds: str, recipe_id: str):
     """Upsert a single recipe. Body is a YAML mapping with the recipe
     fields. The URL-path id wins over any `id` field in the body."""
@@ -129,19 +141,22 @@ def put(ds: str, recipe_id: str):
     # encoding; in that case we still get protected by the read cap below.
     content_length = request.content_length
     if content_length is not None and content_length > MAX_PUT_BYTES:
-        raise ApiError(413, "recipe_too_large",
-                       f"recipe body exceeds {MAX_PUT_BYTES} bytes")
+        raise ApiError(
+            413, "recipe_too_large", f"recipe body exceeds {MAX_PUT_BYTES} bytes"
+        )
 
     raw = request.get_data(cache=False, as_text=False)
     if len(raw) > MAX_PUT_BYTES:
-        raise ApiError(413, "recipe_too_large",
-                       f"recipe body exceeds {MAX_PUT_BYTES} bytes")
+        raise ApiError(
+            413, "recipe_too_large", f"recipe body exceeds {MAX_PUT_BYTES} bytes"
+        )
 
     try:
         parsed = yaml.safe_load(raw.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError) as exc:
-        raise ApiError(400, "recipe_parse_failed",
-                       f"could not parse YAML body: {exc}") from exc
+        raise ApiError(
+            400, "recipe_parse_failed", f"could not parse YAML body: {exc}"
+        ) from exc
 
     if not isinstance(parsed, dict):
         raise ApiError(400, "recipe_shape", "recipe body must be a YAML mapping")
@@ -152,15 +167,22 @@ def put(ds: str, recipe_id: str):
         raise ApiError(400, "recipe_invalid", str(exc)) from exc
     except recipes_svc.TooManyRecipesError as exc:
         raise ApiError(413, "recipe_count_cap", str(exc)) from exc
+    except BlobStoreError as exc:
+        raise ApiError(
+            503,
+            "recipe_storage_unavailable",
+            "user-recipe storage is temporarily unavailable",
+        ) from exc
     except Exception as exc:
-        raise ApiError(500, "recipe_storage_failed",
-                       f"{type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(
+            exc, "recipe_storage_failed", "recipe storage request failed", status=500
+        )
 
     return _yaml_response(stored)
 
 
 @bp.route("/<ds>/<recipe_id>", methods=["DELETE"])
-@auth_required
+@datastack_view_required
 def delete(ds: str, recipe_id: str):
     """Idempotent — deleting a missing recipe returns 200, not 404."""
     _check_datastack(ds)
@@ -170,7 +192,14 @@ def delete(ds: str, recipe_id: str):
         recipes_svc.delete_recipe(store, user_id, ds, recipe_id)
     except recipes_svc.RecipeValidationError as exc:
         raise ApiError(400, "recipe_invalid", str(exc)) from exc
+    except BlobStoreError as exc:
+        raise ApiError(
+            503,
+            "recipe_storage_unavailable",
+            "user-recipe storage is temporarily unavailable",
+        ) from exc
     except Exception as exc:
-        raise ApiError(500, "recipe_storage_failed",
-                       f"{type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(
+            exc, "recipe_storage_failed", "recipe storage request failed", status=500
+        )
     return jsonify({"ok": True})

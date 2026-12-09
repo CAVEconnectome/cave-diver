@@ -26,9 +26,11 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
-from ..auth import auth_required
+from ..auth import datastack_view_required
 from ._helpers import (
+    bind_request_context,
     make_request_client_factory,
+    raise_upstream_or_502,
     request_client_or_401,
     resolve_embedding_or_404,
     resolve_ft_or_404,
@@ -58,7 +60,7 @@ bp = Blueprint("embeddings", __name__, url_prefix="/datastacks")
 
 
 @bp.route("/<ds>/feature_tables", methods=["GET"])
-@auth_required
+@datastack_view_required
 def list_feature_tables(ds: str):
     """List the feature tables (with their nested embeddings) for one datastack.
 
@@ -75,11 +77,9 @@ def list_feature_tables(ds: str):
     try:
         manifest = src.list()
     except ValueError as exc:
-        raise ApiError(
-            502,
-            "manifest_unavailable",
-            f"could not load feature explorer manifest: {exc}",
-        ) from exc
+        raise_upstream_or_502(
+            exc, "manifest_unavailable", "could not load feature explorer manifest"
+        )
 
     return jsonify(
         {
@@ -94,7 +94,7 @@ def list_feature_tables(ds: str):
     "/<ds>/feature_tables/<feature_table_id>/embeddings/<embedding_id>/scatter",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def scatter(ds: str, feature_table_id: str, embedding_id: str):
     """Universe scatter payload for one embedding view, with optional
     channel bindings. Thin parse + dispatch over
@@ -117,6 +117,9 @@ def scatter(ds: str, feature_table_id: str, embedding_id: str):
         mat_version = parse_mat_version(request.args.get("mat_version"))
     except ValueError as exc:
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
+    bind_request_context(
+        ds, mat_version, feature_table=feature_table_id, embedding=embedding_id
+    )
     decoration_tables = parse_decoration_tables(request.args.get("dec"))
 
     client_factory = make_request_client_factory(ds, mat_version)
@@ -142,7 +145,7 @@ def scatter(ds: str, feature_table_id: str, embedding_id: str):
     "/<ds>/feature_tables/<feature_table_id>/column/<path:column>",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def column(ds: str, feature_table_id: str, column: str):
     """Universe-aligned values for one column. Thin parse + dispatch
     over :func:`compute_column`.
@@ -171,6 +174,7 @@ def column(ds: str, feature_table_id: str, column: str):
         mat_version = parse_mat_version(request.args.get("mat_version"))
     except ValueError as exc:
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
+    bind_request_context(ds, mat_version, feature_table=feature_table_id)
     decoration_tables = parse_decoration_tables(request.args.get("dec"))
 
     client_factory = make_request_client_factory(ds, mat_version)
@@ -192,7 +196,7 @@ def column(ds: str, feature_table_id: str, column: str):
     "/<ds>/feature_tables/<feature_table_id>/cells",
     methods=["POST"],
 )
-@auth_required
+@datastack_view_required
 def cells(ds: str, feature_table_id: str):
     """Row payload for the explorer's cell-list table. Thin parse +
     dispatch over :func:`compute_cells`.
@@ -216,6 +220,7 @@ def cells(ds: str, feature_table_id: str):
         mat_version = parse_mat_version(body.get("mat_version"))
     except ValueError as exc:
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
+    bind_request_context(ds, mat_version, feature_table=feature_table_id)
     decoration_tables = parse_decoration_tables(body.get("dec"))
 
     client_factory = make_request_client_factory(ds, mat_version)
@@ -238,7 +243,7 @@ def cells(ds: str, feature_table_id: str):
     "/<ds>/feature_tables/<feature_table_id>/seed_summary",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def seed_summary(ds: str, feature_table_id: str):
     """Connectivity-seed summary *restricted to this feature table*.
     Thin parse + dispatch over :func:`compute_seed_summary`.
@@ -254,6 +259,9 @@ def seed_summary(ds: str, feature_table_id: str):
     Returns ``{n_in, n_out, n_partners, n_universe}``.
     """
     cfg, _, ft = resolve_ft_or_404(ds, feature_table_id)
+    bind_request_context(
+        ds, request.args.get("mat_version"), feature_table=feature_table_id
+    )
     seed_root_id = parse_seed_root(request.args.get("seed"))
     if seed_root_id is None:
         raise ApiError(
@@ -293,7 +301,7 @@ def seed_summary(ds: str, feature_table_id: str):
     "/<ds>/feature_tables/<feature_table_id>/column/<path:column>/histogram",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def column_histogram(ds: str, feature_table_id: str, column: str):
     """Tiny histogram summary of one column. Thin parse + dispatch
     over :func:`compute_column_histogram`.
@@ -318,6 +326,7 @@ def column_histogram(ds: str, feature_table_id: str, column: str):
         mat_version = parse_mat_version(request.args.get("mat_version"))
     except ValueError as exc:
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
+    bind_request_context(ds, mat_version, feature_table=feature_table_id)
     decoration_tables = parse_decoration_tables(request.args.get("dec"))
 
     n_bins_raw = request.args.get("bins", "60")
@@ -358,7 +367,7 @@ def column_histogram(ds: str, feature_table_id: str, column: str):
 @bp.route(
     "/<ds>/feature_tables/<feature_table_id>/distance_to_set", methods=["POST"]
 )
-@auth_required
+@datastack_view_required
 def distance_to_set(ds: str, feature_table_id: str):
     """Distance from a seed cell-id set to every universe cell. Thin
     parse + dispatch over :func:`compute_distance_to_set_payload`.
@@ -380,6 +389,7 @@ def distance_to_set(ds: str, feature_table_id: str):
     """
     cfg, src, ft = resolve_ft_or_404(ds, feature_table_id)
     body = request.get_json(silent=True) or {}
+    bind_request_context(ds, body.get("mat_version"), feature_table=feature_table_id)
     return jsonify(
         compute_distance_to_set_payload(
             ds=ds,
@@ -393,7 +403,7 @@ def distance_to_set(ds: str, feature_table_id: str):
 
 
 @bp.route("/<ds>/feature_tables/<feature_table_id>/resolve_roots", methods=["POST"])
-@auth_required
+@datastack_view_required
 def resolve_roots(ds: str, feature_table_id: str):
     """Batched cell_id → root_id resolve at a specific mat_version.
 
@@ -407,6 +417,7 @@ def resolve_roots(ds: str, feature_table_id: str):
     """
     cfg, _, _ = resolve_ft_or_404(ds, feature_table_id)
     body = request.get_json(silent=True) or {}
+    bind_request_context(ds, body.get("mat_version"), feature_table=feature_table_id)
     mat_version = body.get("mat_version")
     return jsonify(
         compute_resolve_roots(
@@ -419,7 +430,7 @@ def resolve_roots(ds: str, feature_table_id: str):
 
 
 @bp.route("/<ds>/feature_tables/<feature_table_id>/find_cells", methods=["POST"])
-@auth_required
+@datastack_view_required
 def find_cells(ds: str, feature_table_id: str):
     """Cross-version root_id → cell_id lookup for the explorer's
     search box. Thin parse + dispatch over :func:`compute_find_cells`.
@@ -446,6 +457,7 @@ def find_cells(ds: str, feature_table_id: str):
     """
     cfg, _, _ = resolve_ft_or_404(ds, feature_table_id)
     body = request.get_json(silent=True) or {}
+    bind_request_context(ds, body.get("mat_version"), feature_table=feature_table_id)
     return jsonify(
         compute_find_cells(
             ds=ds,

@@ -12,25 +12,10 @@ import {
   useSetUrlParams,
   useUrlParam,
 } from "../../hooks/useUrlState";
-import { randomSubsample, useNglLink } from "../../hooks/useNglLink";
+import { useNglLink } from "../../hooks/useNglLink";
+import { NGL_LOADED_CAP, NGL_VISIBLE_CAP, capForNgl } from "../nglScope";
 import type { PartnerRecord } from "../../api/types";
 
-/** Hard cap on the cells handed to /links/segments at once. The server
- *  allows up to 1000; the explorer caps lower (500) because Neuroglancer
- *  itself starts feeling sluggish past a few hundred segments and the
- *  user rarely needs more for a "look at this group" workflow. Sets
- *  above the cap get randomly sub-sampled — `Open in NGL` on a 50k
- *  filter result is meaningful as a sample, not as a full enumeration. */
-/** Cells visible (rendered) by default when the user opens a large set
- *  in Neuroglancer. The rest of the set still loads into the
- *  segmentation layer's state — they're toggleable inside NG without
- *  re-fetching — but the viewer doesn't try to render geometry for
- *  thousands of cells on arrival. */
-const NGL_VISIBLE_CAP = 20;
-/** Total cells loaded into the NG state. Matches the backend cap on
- *  `_SEGMENTS_LINK_MAX_IDS`; anything past this gets uniformly
- *  subsampled before the request leaves the SPA. */
-const NGL_LOADED_CAP = 10000;
 
 interface ClearPillProps {
   label: string;
@@ -148,6 +133,7 @@ function NglActionPill({
 }
 
 import { CellFilterMenu } from "../CellFilterMenu";
+import { ErrorBoundary } from "../ErrorBoundary";
 import { PartnersTable } from "../PartnersTable";
 import { CellIdSearch } from "./CellIdSearch";
 import { ChannelPicker } from "./ChannelPicker";
@@ -831,16 +817,10 @@ export function FeatureExplorer() {
     if (matVersion === "live" || !ds) return;
     const roots = resolveRoots(cellIds);
     if (roots.length === 0) return;
-    // Two-stage cap: load up to NGL_LOADED_CAP into the NG state, of
-    // which NGL_VISIBLE_CAP render on arrival. The user gets all the
-    // ids in one click (toggle the rest inside NG) without the viewer
-    // choking on geometry. When the visible cap covers the loaded set,
-    // omit visibleRootIds so everything renders by default.
-    const loaded = randomSubsample(roots, NGL_LOADED_CAP);
-    const visible =
-      loaded.length > NGL_VISIBLE_CAP
-        ? randomSubsample(loaded, NGL_VISIBLE_CAP)
-        : undefined;
+    // Two-stage cap — see `components/nglScope.ts`. The user gets all
+    // the ids in one click (toggle the rest inside NG) without the
+    // viewer choking on geometry.
+    const { loaded, visible } = capForNgl(roots);
     await ngl.open({
       kind: "segments",
       ds,
@@ -1261,79 +1241,84 @@ export function FeatureExplorer() {
       />
       <section className={`explore-center${tableOpen ? " table-open" : ""}`}>
         <div className="explore-scatter-wrap">
-          <UniverseScatter
-            ref={scatterRef}
-            ds={ds}
-            featureTableId={ft}
-            embeddingId={emb}
-            x={xBinding}
-            y={yBinding}
-            colorBy={effectiveColorBinding}
-            sizeBy={effectiveSizeBinding}
-            seedRootId={seedRootId}
-            seedCellId={markSeed ? seedCellId : null}
-            baseColor={colorBinding === "__none__" ? colorValue : null}
-            distanceColorMap={
-              colorBinding === "__distance" && distanceProbe
-                ? distanceProbe.byCellId
-                : null
-            }
-            distanceSizeMap={
-              sizeBinding === "__distance" && distanceProbe
-                ? distanceProbe.byCellId
-                : null
-            }
-            sizeMinPx={sizeMinPx}
-            sizeMaxPx={sizeMaxPx}
-            sizeDataMin={sizeDataMin}
-            sizeDataMax={sizeDataMax}
-            colorMin={colorMin}
-            colorMax={colorMax}
-            colormapId={colormapId}
-            colorCenter={colorCenter}
-            decorationTables={decorationTables}
-            matVersion={matVersion}
-            inScopeCellIds={inScopeCellIds}
-            selectedCellIds={effectiveSelection}
-            scopeMode={scopeMode}
-            onPointClick={(cellId, mode) => {
-              // Single-cell counterpart to the lasso. Plain clicks never
-              // reach here (UniverseScatter's handleClick gates on Shift
-              // or Alt) so the gesture is conservative — hovering and
-              // poking around the canvas stays selection-safe. Reuses
-              // the same set-algebra helpers as the lasso so the two
-              // gestures behave like one selection tool with two shapes.
-              if (mode === "add") {
-                unionIntoSelection([cellId]);
-              } else {
-                subtractFromSelection([cellId]);
+          {/* deck.gl renders hundreds of thousands of points over
+              user-chosen channel bindings; a bad binding used to take
+              the whole explorer down. Contain it to the canvas. */}
+          <ErrorBoundary label="scatter">
+            <UniverseScatter
+              ref={scatterRef}
+              ds={ds}
+              featureTableId={ft}
+              embeddingId={emb}
+              x={xBinding}
+              y={yBinding}
+              colorBy={effectiveColorBinding}
+              sizeBy={effectiveSizeBinding}
+              seedRootId={seedRootId}
+              seedCellId={markSeed ? seedCellId : null}
+              baseColor={colorBinding === "__none__" ? colorValue : null}
+              distanceColorMap={
+                colorBinding === "__distance" && distanceProbe
+                  ? distanceProbe.byCellId
+                  : null
               }
-            }}
-            onLassoSelect={(polygonIds, mode) => {
-              // Modifier semantics, Photoshop/Figma/Finder-style:
-              //   replace (no modifier) — drop the in-scope portion of
-              //     the bag and replace it with the lasso (out-of-scope
-              //     members from e.g. Cell ID Search are preserved).
-              //   add (Shift)          — union the lasso into the bag.
-              //   subtract (Alt/Option) — remove the lassoed cells.
-              // polygonIds are guaranteed in-scope (hit-test filters
-              // out-of-scope), so add/subtract can ignore the in-scope
-              // partition.
-              if (mode === "add") {
-                unionIntoSelection(polygonIds);
-              } else if (mode === "subtract") {
-                subtractFromSelection(polygonIds);
-              } else {
-                setSelectionBag((prev) => {
-                  if (!inScopeCellIds) return polygonIds;
-                  const preserved = prev.filter(
-                    (id) => !inScopeCellIds.has(id),
-                  );
-                  return [...preserved, ...polygonIds];
-                });
+              distanceSizeMap={
+                sizeBinding === "__distance" && distanceProbe
+                  ? distanceProbe.byCellId
+                  : null
               }
-            }}
-          />
+              sizeMinPx={sizeMinPx}
+              sizeMaxPx={sizeMaxPx}
+              sizeDataMin={sizeDataMin}
+              sizeDataMax={sizeDataMax}
+              colorMin={colorMin}
+              colorMax={colorMax}
+              colormapId={colormapId}
+              colorCenter={colorCenter}
+              decorationTables={decorationTables}
+              matVersion={matVersion}
+              inScopeCellIds={inScopeCellIds}
+              selectedCellIds={effectiveSelection}
+              scopeMode={scopeMode}
+              onPointClick={(cellId, mode) => {
+                // Single-cell counterpart to the lasso. Plain clicks never
+                // reach here (UniverseScatter's handleClick gates on Shift
+                // or Alt) so the gesture is conservative — hovering and
+                // poking around the canvas stays selection-safe. Reuses
+                // the same set-algebra helpers as the lasso so the two
+                // gestures behave like one selection tool with two shapes.
+                if (mode === "add") {
+                  unionIntoSelection([cellId]);
+                } else {
+                  subtractFromSelection([cellId]);
+                }
+              }}
+              onLassoSelect={(polygonIds, mode) => {
+                // Modifier semantics, Photoshop/Figma/Finder-style:
+                //   replace (no modifier) — drop the in-scope portion of
+                //     the bag and replace it with the lasso (out-of-scope
+                //     members from e.g. Cell ID Search are preserved).
+                //   add (Shift)          — union the lasso into the bag.
+                //   subtract (Alt/Option) — remove the lassoed cells.
+                // polygonIds are guaranteed in-scope (hit-test filters
+                // out-of-scope), so add/subtract can ignore the in-scope
+                // partition.
+                if (mode === "add") {
+                  unionIntoSelection(polygonIds);
+                } else if (mode === "subtract") {
+                  subtractFromSelection(polygonIds);
+                } else {
+                  setSelectionBag((prev) => {
+                    if (!inScopeCellIds) return polygonIds;
+                    const preserved = prev.filter(
+                      (id) => !inScopeCellIds.has(id),
+                    );
+                    return [...preserved, ...polygonIds];
+                  });
+                }
+              }}
+            />
+          </ErrorBoundary>
         </div>
         {/* Drawer: handle always visible; body only when open. */}
         <div className={`explore-drawer${tableOpen ? " open" : ""}`}>
@@ -1378,8 +1363,11 @@ export function FeatureExplorer() {
                   <strong>{cellList.data.total_count.toLocaleString()}</strong>
                   {" cells"}
                   {cellList.data.limit_hit && (
-                    <em>
-                      {" "}— capped at {cellList.data.limit.toLocaleString()}
+                    <em
+                      title="The table shows the first rows of the match; the plots and the scatter still reflect every matching cell."
+                    >
+                      {" "}— capped at {cellList.data.limit.toLocaleString()}.
+                      Narrow the filter scope to see all matching cells.
                     </em>
                   )}
                 </>

@@ -32,8 +32,10 @@ for things CAVE doesn't know (spatial transforms, layer bounds, operator
 preferences).
 
 Two execution waves: **discovery in the application layer** (Phase 1 in
-this plan), **Helm/Terragrunt deployment infrastructure** deferred to a
-follow-up once the application changes are exercised locally.
+this plan), followed by **Helm/Terragrunt deployment infrastructure**. The
+deployment substrate now exists in `cave-helm-charts` and
+`terraform-google-cave`; environment-specific file selection and bucket names
+remain in the consuming Terragrunt repository.
 
 ### Reference implementation
 
@@ -78,7 +80,7 @@ Patterns we're **skipping** vs. Tourguide:
 | Versions, tables/views | CAVE (already on-demand) | Already CAVE-driven |
 | Spatial transform name + layer config | YAML override | Not in CAVE — operator-curated |
 | Aggregation rules, cell-id-lookup tables | YAML override | Operator preference |
-| `live_mode`, decoration warmup | YAML override | Operator policy |
+| `live_mode`, cache alias | YAML override | Operator policy |
 
 ### Entry-point semantics
 
@@ -232,8 +234,8 @@ Reuses:
 - `make_client_with_token` / `make_client_anonymous`
   (`cave_data_viewer/api/cave.py`) — auth-correct CAVE client.
 - `caveclient.tools.caching.CachedClient` — info-call caching at the
-  client layer (replaces our home-grown `_LazyTTLCache` for that
-  specific use case).
+  client layer. Application-level table/version metadata uses the app-owned,
+  thread-safe `SwrCache` primitive.
 - The existing `useUrlParam`/`useSetUrlParams` hooks for state.
 
 ## Verification
@@ -292,16 +294,20 @@ the Helm/Terragrunt manifests are elsewhere). Mirror that split.
   needs them).
 - ConfigMap mounted at `CDV_DATASTACK_CONFIG_DIR` for operator
   overrides (spatial + policy YAML).
-- **No Secret manifest for end-user CAVE access.** Confirmed via Tourguide.
+- **No Secret manifest for CAVE access at all.** Confirmed via Tourguide.
   The user's token rides middle-auth-client's cookie, lands on
   `flask.g.auth_token`, gets passed to `CAVEclient(auth_token=...)`
-  per-request. The deployment never holds a CAVE token for request-path
-  auth.
-- **Warmer CAVE access via mounted cave-secret.** The decoration warmer
-  and `cdv-warm-cache` CLI read
-  `~/.cloudvolume/secrets/cave-secret.json` — mount a service-account
-  CAVE credential there. Identity belongs in a mounted secret, not an
-  env var.
+  per-request. Every CAVE query the service makes is a user's query;
+  the deployment holds no CAVE credential on any path, and no
+  cave-secret is mounted. The only credential it needs is the GCS one
+  below (Workload Identity), for the L2 cache and catalogs.
+- **L1 and L2 cache contents are datastack-scoped and shared across
+  users** — cache keys carry `(datastack, mat_version, table)` and never
+  a user identity, so any user who can reach a datastack sees the same
+  cached snapshots that any other user's query populated. This is sound
+  precisely because CAVE authorizes at the datastack level: reaching the
+  datastack is the permission, and the cache holds nothing finer-grained
+  than that.
 - HPA disabled by default (vertical autoscaling preferred); VPA in
   recommendation mode initially. VPA reads kubelet stats directly —
   no Prometheus dependency.
@@ -315,25 +321,29 @@ the Helm/Terragrunt manifests are elsewhere). Mirror that split.
   `gs://<CDV_GCS_CACHE_BUCKET>`.
 - DNS + cert-manager wiring per environment.
 
-### Periodic warmer — re-shape, don't remove
+The repo-root `microns.env` / `v1dd.env` files are **local dev only**:
+they point at a shared scratch bucket under a `test/cache/` prefix
+(`CDV_GCS_CACHE_PREFIX=test/cache/`). Production bucket, prefix, and the
+matching lifecycle rules all come from Helm — never copy these values
+into a deployment.
 
-The current `PeriodicWarmer` is timer-driven (every N minutes, fetch
-the configured tables). Better fit for this app: trigger warming on
-**first user interaction with a datastack** — when the SPA picks a
-datastack (deep-link or dropdown), it pings a `POST /datastacks/<ds>/warm`
-endpoint that kicks off a background fetch of the cell-type universe
-+ decoration tables for that ds. Fire-and-forget; the response is 202
-immediately. By the time the user starts brushing plots, caches are
-warm.
+### Cache warming — user traffic only
 
-Keep the current periodic-warmer machinery in `services/warmup.py` but
-*don't* schedule it from `create_app()` anymore. The fetch helpers
-inside it are the reusable bits; the timer driver gets replaced with
-the trigger-driven path.
+There is no background warmer. The periodic one was removed along with
+the service-side CAVE credential it required: a timer-driven fetch has
+no user to attribute its queries to, and keeping one meant mounting a
+service-account cave-secret purely to feed it.
 
-**Defer the actual rewrite.** The existing periodic timer works today.
-Worth re-shaping when we've measured cold-start cost in production;
-over-optimizing now is premature. Phase 1+2 leave it as-is.
+Caches fill from real requests instead. The first request for a given
+`(datastack, mat_version, table)` pays the CAVE round-trip under the
+requesting user's token and writes L2; every pod afterwards reads it
+back in ~30 ms. `cdv-warm-cache` still marks a version long-lived so
+those entries survive the bucket's 2-day sweep — a GCS-only operation.
+
+If cold-start cost turns out to matter in production, the shape to reach
+for is trigger-driven: a `POST /datastacks/<ds>/warm` that a user's own
+session fires on datastack selection, running under that user's token.
+Measure first.
 
 ### Operational
 

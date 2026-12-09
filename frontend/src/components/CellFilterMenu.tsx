@@ -6,6 +6,10 @@ import { CellFilterPanel } from "./CellFilterPanel";
 export type ScopeMode = "ghost" | "hide";
 
 interface Props {
+  /** URL param holding the predicate string; forwarded to the inner panel.
+   *  Defaults to `cells`. The table browser passes `dec_filter`. */
+  urlKey?: string;
+
   /** Forwarded to the inner CellFilterPanel — same data the panel needs
    *  when mounted in a rail. */
   columnGroups?: ColumnGroup[];
@@ -90,8 +94,9 @@ export function CellFilterMenu({
   directScopeCount = 0,
   onClearScope,
   label = "Scope",
+  urlKey = "cells",
 }: Props) {
-  const [raw, setRaw] = useUrlParam("cells");
+  const [raw, setRaw] = useUrlParam(urlKey);
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -209,6 +214,7 @@ export function CellFilterMenu({
               sampleRows={sampleRows}
               categoriesByTable={categoriesByTable}
               availableValues={availableValues}
+              urlKey={urlKey}
             />
           </div>
           <ScopeFooter

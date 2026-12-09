@@ -15,9 +15,21 @@ This guide walks you through everything needed to add a new CAVE datastack to th
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-All four are loaded once at app boot. Editing any of them requires a pod restart in production; the dev backend reloads YAML edits via mtime check.
+Datastack/aligned-volume YAML and deployment recipes/examples come from the
+mounted deployment bundle. Dataset recipes and feature-table catalogs may
+instead live under their GCS base URI; those layers use SWR caching so content
+updates propagate without rebuilding or restarting the pod.
 
-In production these directories are injected as ConfigMaps via helm. Locally they live under `config/` in the repo and are bundled into the wheel via hatchling `force-include`. Environment-variable overrides (`CDV_DATASTACK_CONFIG_DIR`, `CDV_ALIGNED_VOLUME_CONFIG_DIR`, `CDV_RECIPES_CONFIG_DIR`, `CDV_EXAMPLES_CONFIG_DIR`) let a deployment point at an injected directory without changing the wheel.
+The wheel and container image deliberately ship no deployment config. Helm
+mounts the deployment bundle at `/app/config`; local Docker does the same with
+one of the checked-in bundles such as `config_minnie/` or `config_v1dd/`.
+Environment-variable overrides (`CDV_DATASTACK_CONFIG_DIR`,
+`CDV_ALIGNED_VOLUME_CONFIG_DIR`, `CDV_RECIPES_CONFIG_DIR`,
+`CDV_EXAMPLES_CONFIG_DIR`) can point each loader at a different mounted path.
+Each names the directory that *holds the YAML files* — e.g.
+`CDV_DATASTACK_CONFIG_DIR=config_minnie/datastacks`, not `config_minnie`.
+Values found there deep-merge onto the bundle's own YAML rather than
+replacing it; see [`datastack-config.md`](./datastack-config.md#overrides-merge-they-do-not-replace).
 
 Helper scripts:
 
@@ -34,7 +46,7 @@ See the **Helper scripts** section at the bottom for usage.
 **Schema:** `cave_data_viewer/api/services/datastack_config.py::DatastackConfig`
 **Field reference:** [`datastack-config.md`](./datastack-config.md) (older, but still accurate for everything *except* the inline `examples:` / `recipes:` blocks — those have moved to the per-file YAMLs in sections 3 & 4).
 
-A datastack YAML carries only the facts tightly tied to one CAVE datastack: live-vs-released mode, cell-id lookup tables, cache aliasing, warmup behavior, and (optionally) a pointer at a feature-explorer manifest. Spatial transforms and synapse-table conventions are inherited from the aligned-volume YAML (see [`aligned-volumes.md`](./aligned-volumes.md)).
+A datastack YAML carries only the facts tightly tied to one CAVE datastack: live-vs-released mode, cell-id lookup tables, cache aliasing, and (optionally) a pointer at a feature-explorer manifest. Spatial transforms and synapse-table conventions are inherited from the aligned-volume YAML (see [`aligned-volumes.md`](./aligned-volumes.md)).
 
 ### Minimum viable datastack
 
@@ -104,30 +116,14 @@ synapse:
       agg: median
 ```
 
-**Decoration warmup.** Periodically refresh whole-decoration-table caches against the latest valid mat version. Off by default.
-
-```yaml
-decoration_warmup:
-  enabled: true
-  tables:
-    - aibs_metamodel_celltypes_v661
-  warm_soma_table: true         # also warms the datastack's default soma table
-  interval_seconds: 3600        # every hour
-  startup_delay_seconds: 180    # wait 3 min after pod boot — avoids
-                                # thundering-herd in autoscaling deployments
-```
-
-**Synapse warmup.** Same idea for synapse tables but driven off a proofreading-status table (declares *which cells* are worth warming).
-
-```yaml
-synapse_warmup:
-  source:
-    table: proofreading_status_and_strategy
-    root_id_column: pt_root_id
-    filters: {status_axon: "eq:true"}
-  max_cells: 2000
-  parallel_workers: 8
-```
+**No warming block.** There is no background warmer, and the
+`decoration_warmup:` / `synapse_warmup:` blocks that used to live here
+have been removed — a YAML that still declares them logs an "ignoring
+unknown field" warning and is otherwise inert. Caches fill from user
+traffic (stale-while-revalidate on the requesting user's token) and
+persist across pods through the GCS L2 cache. Because every CAVE query
+runs under the requesting user's token, **a deployment needs only a GCS
+service account** — no `cave-secret.json`.
 
 **Feature explorer.** Enables `/explore` for this datastack. The embedding catalog directory is derived from `CDV_FEATURE_TABLES_BASE_URI` + the datastack name — no per-datastack manifest URI. See **Section 2** for the per-FT YAML schema and deployment layout.
 
@@ -207,9 +203,9 @@ When `source.uri` IS set explicitly (e.g. a parquet shared by two datastacks; a 
 
 | Deployment | `CDV_FEATURE_TABLES_BASE_URI` | Files at |
 |---|---|---|
-| Local source install | unset | `<repo>/config/feature_tables/<ds>/` |
-| Local Docker (bundled) | unset | `/app/config/feature_tables/<ds>/` (baked into image) |
-| Local Docker (bind-mounted) | `file:///etc/cdv/` | `/etc/cdv/feature_tables/<ds>/` (bind-mount) |
+| Local source install | `file://<bundle>/` | `<bundle>/feature_tables/<ds>/` |
+| Local Docker (bind-mounted) | unset | `/app/config/feature_tables/<ds>/` (bind-mount) |
+| Local Docker (alternate mount) | `file:///etc/cdv/` | `/etc/cdv/feature_tables/<ds>/` (bind-mount) |
 | K8s production | `gs://cdv-cache/` | `gs://cdv-cache/feature_tables/<ds>/` |
 
 Manifests are cached with SWR semantics (soft TTL ~5 min) so edits to the GCS prefix propagate to running pods without a restart.
@@ -334,8 +330,13 @@ A file that fails any of these is logged as a warning at boot and skipped; the r
 1. Build the desired state interactively in `/neuron` (or `/explore`).
 2. Open the Sidebar's Share/Save section, click "Save as my recipe".
 3. Click the YAML button on the saved recipe row → download.
-4. Move the downloaded file into `config/recipes/<ds>/<id>.yaml`, rename the file to match the recipe's `id` field.
-5. Open a PR. The shipped recipe loads on the next pod restart.
+4. Move the downloaded `<id>.yaml` file into `config/recipes/<ds>/`. The
+   export is already the versioned, one-recipe-per-file format consumed by
+   `RecipeRegistry`.
+5. To replace the generated personal id with a stable operator-facing id,
+   change both the YAML's `id` and its filename stem to the same value.
+6. Run `uv run cdv-check-config --config-root <deployment-config-dir>`.
+7. Open a PR. The shipped recipe loads on the next pod restart.
 
 ---
 
@@ -466,7 +467,7 @@ Both scripts are idempotent: they write to a target path and refuse to overwrite
 
 ### `scripts/scaffold_datastack.py`
 
-Emits a starter `config/datastacks/<ds>.yaml` with every common knob present and commented in. Defaults match the public-release shape (live_mode off, cache aliasing prompt, warmup disabled).
+Emits a starter `config/datastacks/<ds>.yaml` with every common knob present and commented in. Defaults match the public-release shape (live_mode off, cache aliasing prompt, feature explorer off).
 
 ```bash
 uv run python scripts/scaffold_datastack.py \

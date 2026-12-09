@@ -395,9 +395,18 @@ function scheduleServerDelete(ds: string, id: string): void {
   void deleteRecipeOnServer(ds, id);
 }
 
+// The SPA is served under a path prefix (BASE_URL, e.g. "/cave-diver/").
+// These four calls bypass `apiFetch` because they speak YAML rather than
+// JSON, so the prefix has to be applied here as well — without it every
+// server-store request 404s under the deployed prefix and the store
+// silently degrades to localStorage-only.
+function recipesUrl(path: string): string {
+  return import.meta.env.BASE_URL.replace(/\/$/, "") + path;
+}
+
 async function putRecipeToServer(ds: string, id: string, body: string): Promise<void> {
   try {
-    const resp = await fetch(`/api/v1/me/recipes/${encodeURIComponent(ds)}/${encodeURIComponent(id)}`, {
+    const resp = await fetch(recipesUrl(`/api/v1/me/recipes/${encodeURIComponent(ds)}/${encodeURIComponent(id)}`), {
       method: "PUT",
       credentials: "include",
       headers: { "Content-Type": "application/yaml" },
@@ -420,7 +429,7 @@ async function putRecipeToServer(ds: string, id: string, body: string): Promise<
 
 async function deleteRecipeOnServer(ds: string, id: string): Promise<void> {
   try {
-    const resp = await fetch(`/api/v1/me/recipes/${encodeURIComponent(ds)}/${encodeURIComponent(id)}`, {
+    const resp = await fetch(recipesUrl(`/api/v1/me/recipes/${encodeURIComponent(ds)}/${encodeURIComponent(id)}`), {
       method: "DELETE",
       credentials: "include",
     });
@@ -438,7 +447,7 @@ async function deleteRecipeOnServer(ds: string, id: string): Promise<void> {
 }
 
 async function fetchServerConfig(): Promise<ServerConfig> {
-  const resp = await fetch("/api/v1/me/recipes/config", { credentials: "include" });
+  const resp = await fetch(recipesUrl("/api/v1/me/recipes/config"), { credentials: "include" });
   if (!resp.ok) throw new Error(`config ${resp.status}`);
   return (await resp.json()) as ServerConfig;
 }
@@ -449,7 +458,7 @@ interface ServerListResult {
 }
 
 async function fetchServerList(ds: string): Promise<ServerListResult> {
-  const resp = await fetch(`/api/v1/me/recipes/${encodeURIComponent(ds)}`, {
+  const resp = await fetch(recipesUrl(`/api/v1/me/recipes/${encodeURIComponent(ds)}`), {
     credentials: "include",
     headers: { Accept: "application/yaml" },
   });

@@ -51,11 +51,20 @@ Reduction = Literal["centroid", "nearest", "mean"]
 # universe size.
 _MAX_SEED_CELL_IDS = 20
 
-# Top-K truncation defaults. The default is set high enough to ship
-# the entire universe for every public connectome we know about; the
-# ceiling stays in place as a guard against runaway client requests.
-_DEFAULT_DISTANCE_LIMIT = 200000
-_MAX_DISTANCE_LIMIT = 1000000
+# Top-K truncation. The default is what a caller gets when it doesn't
+# ask — 20k is well past what the SPA renders or a human inspects, and
+# a client that genuinely wants the whole universe can say so up to the
+# ceiling. The ceiling bounds the response: every returned entry is a
+# (cell_id string, float) pair in JSON, so 200k is already tens of MB.
+# Both were an order of magnitude higher and effectively meant "no cap".
+_DEFAULT_DISTANCE_LIMIT = 20_000
+_MAX_DISTANCE_LIMIT = 200_000
+
+# Feature-subset ceiling. The PCA / Mahalanobis paths build an
+# n_features × n_features covariance and SVD it, so this is quadratic
+# work driven straight off a request field. No real embedding table has
+# more than a few dozen feature columns.
+_MAX_FEATURE_COLUMNS = 64
 
 
 @dataclass
@@ -374,6 +383,13 @@ def compute_distance_to_set_payload(
                 "feature_columns must include at least 2 columns "
                 "(distance in 1D collapses to absolute difference and "
                 "PCA / Mahalanobis are undefined)",
+            )
+        if len(feature_columns) > _MAX_FEATURE_COLUMNS:
+            raise ApiError(
+                422,
+                "invalid_feature_columns",
+                f"At most {_MAX_FEATURE_COLUMNS} feature_columns per request; "
+                f"got {len(feature_columns)}.",
             )
 
     clip_setting = ft.clip_percentiles

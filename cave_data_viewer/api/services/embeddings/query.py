@@ -98,7 +98,7 @@ class FeatureTableQuery:
         with timer("embedding_frame_load"):
             df = load_feature_table_frame(self.datastack, self.feature_table).copy()
         # Normalize the id column so downstream code (resolve_plot,
-        # _apply_cell_filters, universe-color lookup) can read a single
+        # apply_cell_filters, universe-color lookup) can read a single
         # canonical name regardless of how the manifest declared it.
         if self.feature_table.id_column != "cell_id":
             df = df.rename(columns={self.feature_table.id_column: "cell_id"})
@@ -203,24 +203,37 @@ class FeatureTableQuery:
                 mat_version=self.mat_version,
                 table=table,
             )
-            # Column discovery from the snapshot rows. `pt_position` is
-            # the partner-side scaffolding for spatial features; the
-            # explorer never renders it, so drop it before materializing.
-            all_cols: set[str] = set()
+            if not snapshot:
+                continue
+            # Resolve each row's decoration record ONCE, then fill each
+            # column from it. The previous shape was
+            # `tables × columns × rows` dict lookups — on a 94k-cell
+            # explorer frame with a 10-column decoration table that is
+            # ~1M dict lookups per request, for 94k rows of actual data.
+            #
+            # `pt_position` is the partner-side scaffolding for spatial
+            # features; the explorer never renders it, so drop it before
+            # materializing.
+            rows: list[dict | None] = [
+                None if rid is None else snapshot.get(int(rid))
+                for rid in resolved_root_ids
+            ]
+            all_cols: list[str] = []
+            seen: set[str] = set()
             for row in snapshot.values():
-                all_cols.update(row.keys())
-            all_cols.discard("pt_position")
+                for col in row:
+                    if col not in seen:
+                        seen.add(col)
+                        all_cols.append(col)
             for col in all_cols:
-                wire_col = f"{table}.{col}"
-                values: list[Any] = []
-                for rid in resolved_root_ids:
-                    if rid is None:
-                        values.append(None)
-                        continue
-                    row = snapshot.get(int(rid))
-                    if row is None:
-                        values.append(None)
-                    else:
-                        values.append(row.get(col))
-                df[wire_col] = values
+                if col == "pt_position":
+                    continue
+                # Assigned as a plain list, exactly as before, so pandas'
+                # dtype inference (int64 when dense, float64/NaN when
+                # sparse, object for strings) is unchanged. A pivot-and-
+                # reindex would coerce dense ints to floats on any column
+                # with a gap.
+                df[f"{table}.{col}"] = [
+                    None if row is None else row.get(col) for row in rows
+                ]
         return df

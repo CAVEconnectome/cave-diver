@@ -49,14 +49,13 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 from typing import Literal
 
 import yaml
 from flask import current_app
 from pydantic import BaseModel, Field, ValidationError
 
-from .uri import fetch_bytes, list_yaml_uris
+from ..uri import UriReader, fetch_bytes, list_yaml_uris
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +79,7 @@ def resolve_manifest_uri(base_uri: str, datastack: str) -> str:
     if not base_uri.endswith("/"):
         base_uri = base_uri + "/"
     return f"{base_uri}feature_tables/{datastack}/"
+
 
 # Filename basename allowlist for per-file feature-table YAMLs in a
 # directory. Same shape as the recipe-registry id pattern: lowercase
@@ -277,6 +277,7 @@ class FeatureTableSpec(BaseModel):
     standardize: bool = True
     clip_percentiles: tuple[float, float] | None = (0.1, 99.9)
 
+
 class Manifest(BaseModel):
     """Parsed + validated feature-table catalog.
 
@@ -332,29 +333,39 @@ def fetch_and_parse_manifest(uri: str, *, project: str | None = None) -> Manifes
     overall load returns the valid feature tables. A hard failure only
     happens when the URI itself can't be reached.
     """
+    reader = UriReader(project=project)
+
     # Single file: end-of-path is `.yaml`.
     if uri.endswith(".yaml") or uri.endswith(".yml"):
-        ft = _fetch_and_validate_ft(uri, project=project, check_filename_basename=False)
+        ft = _fetch_and_validate_ft(
+            uri,
+            reader=reader,
+            check_filename_basename=False,
+        )
         return Manifest(feature_tables=[ft] if ft is not None else [])
 
     # Directory / prefix: list children.
-    child_uris = list_yaml_uris(uri, project=project)
+    child_uris = list_yaml_uris(uri, reader=reader)
     if not child_uris:
-        logger.warning(
-            "manifest dir %s contained no .yaml feature-table files", uri
-        )
+        logger.warning("manifest dir %s contained no .yaml feature-table files", uri)
         return Manifest(feature_tables=[])
 
     seen_ids: set[str] = set()
     out: list[FeatureTableSpec] = []
     for child in sorted(child_uris):
-        ft = _fetch_and_validate_ft(child, project=project, check_filename_basename=True)
+        ft = _fetch_and_validate_ft(
+            child,
+            reader=reader,
+            check_filename_basename=True,
+        )
         if ft is None:
             continue
         if ft.id in seen_ids:
             logger.warning(
                 "manifest dir %s: duplicate feature_table id %r in %s, keeping first",
-                uri, ft.id, child,
+                uri,
+                ft.id,
+                child,
             )
             continue
         seen_ids.add(ft.id)
@@ -363,16 +374,17 @@ def fetch_and_parse_manifest(uri: str, *, project: str | None = None) -> Manifes
 
 
 def _fetch_and_validate_ft(
-    uri: str, *, project: str | None, check_filename_basename: bool
+    uri: str,
+    *,
+    reader: UriReader,
+    check_filename_basename: bool,
 ) -> FeatureTableSpec | None:
     """Fetch one per-file YAML and validate it as a FeatureTableSpec.
-    Returns None (with a warning log) on any per-file failure so a sibling
-    bad file doesn't sink the whole load."""
-    try:
-        body = fetch_bytes(uri, project=project)
-    except Exception as e:
-        logger.warning("feature_table file %s: fetch failed: %s", uri, e)
-        return None
+    Invalid content returns ``None`` so a malformed sibling does not sink the
+    catalog. Transport failures propagate and reject the refresh as a unit,
+    preserving the SWR cache's last-known-good catalog.
+    """
+    body = fetch_bytes(uri, reader=reader)
     try:
         data = yaml.safe_load(body)
     except yaml.YAMLError as e:
@@ -381,7 +393,8 @@ def _fetch_and_validate_ft(
     if not isinstance(data, dict):
         logger.warning(
             "feature_table file %s: top-level must be a mapping (got %s)",
-            uri, type(data).__name__,
+            uri,
+            type(data).__name__,
         )
         return None
 
@@ -389,7 +402,9 @@ def _fetch_and_validate_ft(
     if sv not in SUPPORTED_SCHEMA_VERSIONS:
         logger.warning(
             "feature_table file %s: unsupported schema_version=%r (supported: %s)",
-            uri, sv, sorted(SUPPORTED_SCHEMA_VERSIONS),
+            uri,
+            sv,
+            sorted(SUPPORTED_SCHEMA_VERSIONS),
         )
         return None
 
@@ -399,13 +414,17 @@ def _fetch_and_validate_ft(
         if body_id != basename:
             logger.warning(
                 "feature_table file %s: id %r doesn't match filename basename %r; skipping",
-                uri, body_id, basename,
+                uri,
+                body_id,
+                basename,
             )
             return None
         if not isinstance(body_id, str) or not _FT_ID_PATTERN.match(body_id):
             logger.warning(
                 "feature_table file %s: id %r doesn't match %s; skipping",
-                uri, body_id, _FT_ID_PATTERN.pattern,
+                uri,
+                body_id,
+                _FT_ID_PATTERN.pattern,
             )
             return None
 
@@ -430,13 +449,16 @@ def _fetch_and_validate_ft(
         except ValidationError as e:
             logger.warning(
                 "feature_table file %s: skipping categories entry %d (%s)",
-                uri, j, e,
+                uri,
+                j,
+                e,
             )
             continue
         if cat.id in seen_cat_ids:
             logger.warning(
                 "feature_table file %s: duplicate category id %r, keeping first",
-                uri, cat.id,
+                uri,
+                cat.id,
             )
             continue
         seen_cat_ids.add(cat.id)
@@ -450,13 +472,16 @@ def _fetch_and_validate_ft(
         except ValidationError as e:
             logger.warning(
                 "feature_table file %s: skipping embeddings entry %d (%s)",
-                uri, j, e,
+                uri,
+                j,
+                e,
             )
             continue
         if emb.id in seen_emb_ids:
             logger.warning(
                 "feature_table file %s: duplicate embedding id %r, keeping first",
-                uri, emb.id,
+                uri,
+                emb.id,
             )
             continue
         seen_emb_ids.add(emb.id)
@@ -478,7 +503,8 @@ def _fetch_and_validate_ft(
         ft = ft.model_copy(
             update={
                 "source": FeatureTableSourceRef(
-                    kind=ft.source.kind, uri=default_uri,
+                    kind=ft.source.kind,
+                    uri=default_uri,
                 )
             }
         )
@@ -489,16 +515,14 @@ def _fetch_and_validate_ft(
 def _basename_of(uri: str) -> str:
     """Strip the path and the `.yaml`/`.yml` extension from a URI."""
     last_slash = uri.rfind("/")
-    name = uri[last_slash + 1:] if last_slash >= 0 else uri
+    name = uri[last_slash + 1 :] if last_slash >= 0 else uri
     for ext in (".yaml", ".yml"):
         if name.endswith(ext):
             return name[: -len(ext)]
     return name
 
 
-def get_manifest(
-    datastack: str, uri: str, *, project: str | None = None
-) -> Manifest:
+def get_manifest(datastack: str, uri: str, *, project: str | None = None) -> Manifest:
     """Return the manifest, cached.
 
     Cache key is ``(datastack,)`` — the manifest URI is a
@@ -534,18 +558,18 @@ def get_manifest(
 
 
 def _schedule_refresh(cache, key, uri: str, *, project: str | None) -> None:
-    """Refresh a stale manifest entry in a daemon thread."""
+    """Queue one deduplicated refresh for a stale manifest entry."""
 
-    def _refresh() -> None:
-        try:
-            manifest = fetch_and_parse_manifest(uri, project=project)
-            cache.set(key, manifest)
-        except Exception as e:
-            logger.warning(
-                "manifest %s: background refresh failed (%s); keeping stale entry",
-                uri, e,
-            )
+    revalidator = current_app.extensions.get("dcv_catalog_revalidator")
+    if revalidator is None:
+        logger.warning(
+            "manifest %s: catalog revalidator is not configured; keeping stale entry",
+            uri,
+        )
+        return
 
-    threading.Thread(
-        target=_refresh, daemon=True, name="cdv-manifest-refresh"
-    ).start()
+    def _refresh(_cache=cache, _key=key, _uri=uri, _project=project) -> None:
+        manifest = fetch_and_parse_manifest(_uri, project=_project)
+        _cache.set(_key, manifest)
+
+    revalidator.submit(("embedding_manifest", *key), _refresh)

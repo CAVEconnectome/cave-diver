@@ -43,6 +43,7 @@ from cave_data_viewer.api.services.swr import (
         (ca.get_embedding_frame_cache, ImmutableCache),
         (ca.get_embedding_matrix_cache, ImmutableCache),
         (ca.get_embedding_pca_cache, ImmutableCache),
+        (ca.get_table_meta_cache, SwrCache),
         (ca.get_datastack_info_cache, SwrCache),
         (ca.get_embedding_manifest_cache, SwrCache),
     ],
@@ -86,10 +87,14 @@ def test_synapse_cache_key_applies_alias(app):
             side_effect=lambda ds: "alias_target" if ds == "aliased_ds" else ds,
         ):
             assert ca.synapse_cache_key("plain_ds", 1234, "abc") == (
-                "plain_ds", 1234, "abc",
+                "plain_ds",
+                1234,
+                "abc",
             )
             assert ca.synapse_cache_key("aliased_ds", 1234, "abc") == (
-                "alias_target", 1234, "abc",
+                "alias_target",
+                1234,
+                "abc",
             )
 
 
@@ -129,10 +134,24 @@ def test_column_histogram_cache_key_normalizes_decoration_tuple(app):
             return_value="ds",
         ):
             key_from_list = ca.column_histogram_cache_key(
-                "x", "ft1", "col", ["a", "b"], 1, 50, "linear", None,
+                "x",
+                "ft1",
+                "col",
+                ["a", "b"],
+                1,
+                50,
+                "linear",
+                None,
             )
             key_from_tuple = ca.column_histogram_cache_key(
-                "x", "ft1", "col", ("a", "b"), 1, 50, "linear", None,
+                "x",
+                "ft1",
+                "col",
+                ("a", "b"),
+                1,
+                50,
+                "linear",
+                None,
             )
     assert key_from_list == key_from_tuple
     assert isinstance(key_from_list[3], tuple)

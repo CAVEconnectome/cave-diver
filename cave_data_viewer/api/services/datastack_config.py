@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 import yaml
-from cachetools import LRUCache
 from pydantic import BaseModel, Field, field_validator
 
 from flask import current_app
@@ -34,7 +33,9 @@ def _warn_unknown_fields(model_class: type[BaseModel], data: Any, source: Path) 
         if key not in known:
             logger.warning(
                 "config %s: ignoring unknown field %r (known: %s)",
-                source, key, sorted(known),
+                source,
+                key,
+                sorted(known),
             )
             continue
         _walk_annotation(fields[key].annotation, value, source)
@@ -46,6 +47,7 @@ def _arm_matches_kind(arm: Any, kind: str) -> bool:
     discriminator picks the right arm and we don't log false "unknown
     field" warnings against the wrong one."""
     import typing
+
     if not (isinstance(arm, type) and issubclass(arm, BaseModel)):
         return False
     kind_field = arm.model_fields.get("kind")
@@ -115,7 +117,60 @@ def _walk_annotation(annotation: Any, value: Any, source: Path) -> None:
 # `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR` overrides.
 # Missing directories are silently skipped, so an empty deployment is
 # a valid state (the datastack picker just renders empty).
+#
+# `parents[3]` is the repository root for a *source* checkout
+# (`<repo>/cave_data_viewer/api/services/datastack_config.py`). In a wheel
+# install the same expression resolves to `<site-packages>/config`, which
+# is not ours and may belong to some unrelated distribution. So the
+# constant is only ever consumed through :func:`_repo_root_config_dir`,
+# which requires the directory to exist *and* to carry a `datastacks/`
+# subdirectory before treating it as a config root. Everything else goes
+# through `CDV_DATASTACK_CONFIG_DIR` / `CDV_ALIGNED_VOLUME_CONFIG_DIR`.
 _REPO_ROOT_CONFIG = Path(__file__).resolve().parents[3] / "config"
+
+
+def _repo_root_config_dir() -> Path | None:
+    """`_REPO_ROOT_CONFIG` when it is plausibly *this* project's config
+    bundle, else ``None``.
+
+    The "plausibly ours" test is the presence of a `datastacks/`
+    subdirectory: a source checkout (or the Docker `/app/config`
+    bind-mount) has one; a stray `site-packages/config` directory left by
+    another distribution does not.
+    """
+    if not _REPO_ROOT_CONFIG.is_dir():
+        return None
+    if not (_REPO_ROOT_CONFIG / "datastacks").is_dir():
+        return None
+    return _REPO_ROOT_CONFIG
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge `override` onto `base`, returning a new dict.
+
+    Merge rules, applied per key:
+
+    - both sides are mappings → merge recursively (so a partial override
+      such as ``synapse: {position_prefix: anchor_pt}`` keeps the base's
+      ``columns`` / ``aggregation_rules``);
+    - anything else → the override's value replaces the base's outright.
+      In particular **lists are replaced, never concatenated** — an
+      override that sets ``synapse.columns`` states the whole projection,
+      and an override that sets ``root_id_lookup_alt_tables: []``
+      genuinely clears the list.
+
+    An explicit ``null`` in the override is a value like any other and
+    replaces the base entry (YAML ``synapse: ~`` means "no per-datastack
+    synapse block", not "inherit").
+    """
+    merged = dict(base)
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(existing, value)
+        else:
+            merged[key] = value
+    return merged
 
 
 # Schema-level default for `SynapseConfig.columns`. Limited to fields that
@@ -155,6 +210,7 @@ class SpatialConfig(BaseModel):
     thalamus provider would define its own keys (e.g. `nucleus_center_nm`).
     Each provider validates its own params at construction.
     """
+
     provider: str | None = None
     provider_module: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
@@ -194,8 +250,11 @@ class SynapseConfig(BaseModel):
     Common pattern: `{mean_size: {column: size, agg: mean}}` to add a
     mean-synapse-size column.
     """
+
     position_prefix: str = "ctr_pt"
-    columns: list[str] | None = Field(default_factory=lambda: list(DEFAULT_SYNAPSE_COLUMNS))
+    columns: list[str] | None = Field(
+        default_factory=lambda: list(DEFAULT_SYNAPSE_COLUMNS)
+    )
     aggregation_rules: dict[str, AggregationRule] = Field(default_factory=dict)
 
     def merged_columns(self) -> list[str] | None:
@@ -215,7 +274,9 @@ class SynapseConfig(BaseModel):
         """Plain-dict view of the aggregation rules for `NeuronQuery`, which
         accepts `{name: {column, agg}}` rather than the validated AggregationRule
         instances."""
-        return {name: rule.model_dump() for name, rule in self.aggregation_rules.items()}
+        return {
+            name: rule.model_dump() for name, rule in self.aggregation_rules.items()
+        }
 
 
 class AlignedVolumeConfig(BaseModel):
@@ -230,64 +291,9 @@ class AlignedVolumeConfig(BaseModel):
     color palettes, default Neuroglancer image layers, etc.) can land here
     without touching every datastack YAML.
     """
+
     spatial: SpatialConfig = Field(default_factory=SpatialConfig)
     synapse: SynapseConfig = Field(default_factory=SynapseConfig)
-
-
-class SynapseWarmupSource(BaseModel):
-    """Where the warming script finds cells to warm.
-
-    Queries `table` (typically a proofreading-status table) with the
-    given `filters`, then collects the unique values of `root_id_column`
-    as the warm-set. Static config — describes *how* to find cells, not
-    *which* version to warm. The version is supplied at script
-    invocation time.
-    """
-    table: str
-    root_id_column: str = "pt_root_id"
-    filters: dict = Field(default_factory=dict)
-
-
-class SynapseWarmup(BaseModel):
-    """Per-datastack warming configuration. Read by `cdv-warm-cache`;
-    the running service ignores this block.
-
-    `max_cells` is the default cap if `--max-cells` isn't passed on the
-    CLI. `parallel_workers` is the default for `--workers`.
-    """
-    source: SynapseWarmupSource | None = None
-    max_cells: int = 2000
-    parallel_workers: int = 8
-
-
-class DecorationWarmup(BaseModel):
-    """Periodic warming for whole-table decoration caches.
-
-    Each registered job fetches `(datastack, latest_valid_mat_version, table)`
-    on a periodic schedule. The latest version is resolved at every fire (not
-    pinned at config time) so the cache rolls forward as new mat versions are
-    published. Live mode is never warmed.
-
-    `startup_delay_seconds` defers the first run after pod boot — set to a few
-    minutes in autoscaling deployments so a scale-up event doesn't thunder into
-    CAVE the moment new pods come up. Random jitter up to 60s is added on top.
-
-    `enabled` must be true to register any jobs from this config; off by default
-    so the dev server doesn't warm anything unless explicitly opted in.
-    """
-    enabled: bool = False
-    # `tables` is the canonical list of annotation tables the warmer
-    # should fetch and cache. Cell-type tables, status tables, anything
-    # — they all use the same in-process generic-decoration cache (per
-    # the cell_type / table cache merger).
-    tables: list[str] = Field(default_factory=list)
-    # Legacy field, retained for backward compatibility with existing
-    # YAMLs. The loader at `_register_warmup_jobs` reads `tables` first
-    # and falls back to this. New configs should use `tables`.
-    cell_type_tables: list[str] = Field(default_factory=list)
-    warm_soma_table: bool = False  # warms the datastack info's default soma_table
-    interval_seconds: float = 3600.0
-    startup_delay_seconds: float = 0.0
 
 
 class CellIdLookup(BaseModel):
@@ -391,6 +397,7 @@ class TourPlotBindings(BaseModel):
     No fields are required. An empty bindings object is a valid 'configure
     me' panel; users will see the panel mount with an empty editor.
     """
+
     x: str | None = None
     y: str | None = None
     hue: str | None = None
@@ -422,6 +429,7 @@ class TourPlot(BaseModel):
     filter. Maps to a panel id in the `?unfilter=` URL list at apply time.
     Defaults to false (panel respects the cell filter).
     """
+
     id: str | None = None
     summary_kind: str | None = None
     bindings: TourPlotBindings | None = None
@@ -437,6 +445,7 @@ class TourBase(BaseModel):
     almost nothing in common (no plots/hide/show/coll), so composition
     via ExplorerState keeps the on-disk YAML cleaner than dragging
     connectivity fields onto a class that doesn't use them."""
+
     id: str
     title: str
     description: str | None = None
@@ -444,7 +453,7 @@ class TourBase(BaseModel):
     plots: list[TourPlot] = Field(default_factory=list)
     # Raw `?cells=` URL value. Shape: `<table>.<col>:<op>:<val>[,...]`.
     # Plumbed through verbatim so the existing CellFilter parser is the
-    # single source of truth for syntax — see services/plots.py::_parse_cells_param.
+    # single source of truth for syntax — see services/cell_filters.py::parse_cell_filters.
     cells: str | None = None
     # Pass-throughs to the existing URL state from feature D.
     hide: list[str] = Field(default_factory=list)
@@ -465,6 +474,7 @@ class Example(TourBase):
     explorer landings aren't supported. If a future need arises, add an
     `ExplorerExample` and lift Example into a discriminated union the
     same way Recipe was."""
+
     mat_version: int
     root: str
 
@@ -477,6 +487,7 @@ class ConnectivityRecipe(TourBase):
 
     The `kind` literal is the discriminator for the Recipe union below —
     every connectivity recipe carries `kind: connectivity`."""
+
     kind: Literal["connectivity"] = "connectivity"
 
 
@@ -494,6 +505,7 @@ class ExplorerState(BaseModel):
     SPA's explorerAdapter flattens these into URL params at apply time
     (and pulls Selection out separately to push into the selection-bag
     store, since it's not URL-backed)."""
+
     # Identity: which feature table + which embedding view within it.
     ft: str | None = None
     emb: str | None = None
@@ -541,11 +553,61 @@ class ExplorerRecipe(BaseModel):
     Doesn't inherit from TourBase — explorer has its own field set with
     no plots/hide/show/coll. Common metadata fields (id/title/...) are
     mirrored explicitly to keep the model self-contained."""
+
     id: str
     title: str
     description: str | None = None
     kind: Literal["explorer"] = "explorer"
     explorer: ExplorerState = Field(default_factory=ExplorerState)
+
+
+class TablesState(BaseModel):
+    """`/tables/:name` view state captured for save/restore.
+
+    Mirrors the frontend `TablesState` in `api/types.ts`, whose
+    `TABLES_FIELDS` descriptor table is the source of truth for the
+    URL mapping.
+
+    `table` is required and is a **path segment**, not a query param —
+    a tables recipe without a table has nothing to open, so Pydantic
+    rejects it here rather than letting the SPA discover it at apply
+    time.
+
+    `filters` holds raw URL grammar entries (`<col>=<value>`,
+    `<col>__gte=<value>`) for base-table columns, mirroring
+    `ConnectivityRecipe.cells` being a raw URL value. `dec_filter` is the
+    merged-column predicate string in the shared
+    `<table>.<col>:<op>:<val>` clause grammar.
+
+    There is deliberately no join column: attach is only offered on tables
+    whose rows describe a single cell, which have exactly one segment
+    column, so there is never a choice to record. (`dec_join_column`
+    survives on the API for scripted callers combining `select_columns`
+    with `dec`.)"""
+
+    table: str
+    decoration_tables: list[str] = Field(default_factory=list)
+    dec_filter: str | None = None
+    filters: list[str] = Field(default_factory=list)
+    sort: list[str] = Field(default_factory=list)
+    coll: list[str] = Field(default_factory=list)
+    limit: int | None = None
+
+
+class TablesRecipe(BaseModel):
+    """Table-browser-shaped recipe. "Apply" navigates to
+    `/tables/<table>` and restores the attached decoration tables, the
+    join column, both filter families, sort and collapsed groups.
+
+    Like ExplorerRecipe, doesn't inherit from TourBase — it has its own
+    field set with no plots/cells, and mirrors the common metadata
+    fields explicitly."""
+
+    id: str
+    title: str
+    description: str | None = None
+    kind: Literal["tables"] = "tables"
+    tables: TablesState
 
 
 # Discriminated union. Pydantic picks the arm by the value of `kind`;
@@ -554,7 +616,7 @@ class ExplorerRecipe(BaseModel):
 # the design calls for. Built-in-recipe entries in datastack YAMLs and
 # personal recipes loaded via services/recipes.py both flow through this.
 Recipe = Annotated[
-    Union[ConnectivityRecipe, ExplorerRecipe],
+    Union[ConnectivityRecipe, ExplorerRecipe, TablesRecipe],
     Field(discriminator="kind"),
 ]
 
@@ -566,8 +628,6 @@ class DatastackConfig(BaseModel):
     # to inherit everything — the common case when a datastack uses the same
     # synapse table conventions as the rest of its aligned_volume.
     synapse: SynapseConfig | None = None
-    decoration_warmup: DecorationWarmup | None = None
-    synapse_warmup: SynapseWarmup | None = None
     # Whether to expose the "live" query mode to the SPA. CAVE always *can* serve
     # live queries against any datastack, but for public datasets users effectively
     # only have the released materializations — surfacing "live" is misleading and
@@ -650,18 +710,24 @@ class DatastackConfig(BaseModel):
         )
 
 
-
-# Cache stores `(cfg, signature)` so we can invalidate when a watched YAML
-# changes mtime — without this, the dev workflow needs a server restart for
-# every YAML edit because Flask's debug reloader only watches .py files.
-_config_cache: LRUCache = LRUCache(maxsize=64)
+def _require_config_cache(extension_key: str):
+    """Return an app-owned config cache or fail on incomplete app wiring."""
+    cache = current_app.extensions.get(extension_key)
+    if cache is None:
+        raise RuntimeError(
+            f"{extension_key!r} not initialized; construct the application "
+            "with cave_data_viewer.api.create_app()"
+        )
+    return cache
 
 
 def _yaml_signature(paths: list[Path]) -> tuple:
     """Stable mtime signature across the (possibly two) YAML sources for a
     given datastack. Files that don't exist contribute -1 so creation is
     detected too."""
-    return tuple((str(p), p.stat().st_mtime) if p.is_file() else (str(p), -1.0) for p in paths)
+    return tuple(
+        (str(p), p.stat().st_mtime) if p.is_file() else (str(p), -1.0) for p in paths
+    )
 
 
 def _validate_tour_ids(cfg: DatastackConfig, datastack: str) -> None:
@@ -673,47 +739,88 @@ def _validate_tour_ids(cfg: DatastackConfig, datastack: str) -> None:
     """
 
 
-def load_datastack_config(datastack: str) -> DatastackConfig:
-    """Resolve `<datastack>.yaml`. `<_REPO_ROOT_CONFIG>/datastacks/` is
-    always checked (the dev source / the Docker bind-mount target);
-    `CDV_DATASTACK_CONFIG_DIR` is checked last and wins on conflict,
-    letting operators layer deployment-specific overrides on top.
-    Datastacks with no YAML in either location fall back to schema
-    defaults.
+def datastack_config_dirs() -> list[Path]:
+    """Directories searched for `<datastack>.yaml`, in precedence order
+    (later wins).
 
-    Cached per `(<source>.yaml mtime, override.yaml mtime)`, so editing a
-    YAML in dev invalidates the entry on the next request — no server
-    restart.
+    The repo-root `config/datastacks/` comes first and only when
+    :func:`_repo_root_config_dir` accepts it (source checkouts and the
+    Docker `/app/config` bind-mount). `CDV_DATASTACK_CONFIG_DIR` — which
+    points *directly at the directory holding the YAML files*, not at its
+    parent bundle — is appended last so a deployment override layers on
+    top of whatever the image ships.
     """
+    dirs: list[Path] = []
+    repo_root = _repo_root_config_dir()
+    if repo_root is not None:
+        dirs.append(repo_root / "datastacks")
     extra_dir = current_app.config.get("DATASTACK_CONFIG_DIR")
-    paths = [_REPO_ROOT_CONFIG / "datastacks" / f"{datastack}.yaml"]
     if extra_dir:
-        paths.append(Path(extra_dir) / f"{datastack}.yaml")
+        dirs.append(Path(extra_dir))
+    return dirs
+
+
+def aligned_volume_config_dirs() -> list[Path]:
+    """Directories searched for `<aligned_volume>.yaml`, in precedence
+    order (later wins). Mirrors :func:`datastack_config_dirs`;
+    `CDV_ALIGNED_VOLUME_CONFIG_DIR` points directly at the directory
+    holding the YAML files."""
+    dirs: list[Path] = []
+    repo_root = _repo_root_config_dir()
+    if repo_root is not None:
+        dirs.append(repo_root / "aligned_volumes")
+    extra_dir = current_app.config.get("ALIGNED_VOLUME_CONFIG_DIR")
+    if extra_dir:
+        dirs.append(Path(extra_dir))
+    return dirs
+
+
+def load_datastack_config(datastack: str) -> DatastackConfig:
+    """Resolve `<datastack>.yaml` across every directory
+    :func:`datastack_config_dirs` reports.
+
+    **Overrides merge, they do not replace.** The YAML *documents* are
+    deep-merged in path order (see :func:`_deep_merge`: later wins per
+    key, nested mappings merge recursively, lists replace) and the merged
+    document is validated once. So a deployment override that sets only
+    ``live_mode: false`` keeps every other field the base YAML declared,
+    and one that sets only ``synapse: {position_prefix: anchor_pt}``
+    keeps the base's ``synapse.columns``.
+
+    Datastacks with no YAML in any location fall back to schema defaults.
+
+    Cached per `(<path>.yaml mtime, ...)` across every candidate path, so
+    editing a YAML in dev invalidates the entry on the next request — no
+    server restart.
+    """
+    paths = [d / f"{datastack}.yaml" for d in datastack_config_dirs()]
 
     signature = _yaml_signature(paths)
-    cached = _config_cache.get(datastack)
-    if cached is not None and cached[1] == signature:
-        return cached[0]
+    cache = _require_config_cache("dcv_datastack_config_cache")
+    hit = cache.get(datastack)
+    if hit is not None:
+        (cached_cfg, cached_signature), _freshness = hit
+        if cached_signature == signature:
+            return cached_cfg
 
-    cfg = DatastackConfig()
+    merged: dict[str, Any] = {}
     for path in paths:
         if path.is_file():
             data: dict[str, Any] = yaml.safe_load(path.read_text()) or {}
             _warn_unknown_fields(DatastackConfig, data, path)
-            cfg = DatastackConfig.model_validate(data)
+            merged = _deep_merge(merged, data)
+    cfg = DatastackConfig.model_validate(merged)
     _validate_tour_ids(cfg, datastack)
-    _config_cache[datastack] = (cfg, signature)
+    cache.set(datastack, (cfg, signature))
     return cfg
 
 
 def list_configured_datastacks() -> list[str]:
-    """Names of every datastack that has a YAML in either of the two
-    config locations searched by :func:`load_datastack_config` —
-    `<_REPO_ROOT_CONFIG>/datastacks/` (the dev / bind-mount source) and
-    the operator override `CDV_DATASTACK_CONFIG_DIR`. The override dir
-    wins on conflict for *config content*; here it's strictly additive
-    — the union of stems across both locations is what the SPA's
-    picker offers.
+    """Names of every datastack that has a YAML in any of the config
+    locations searched by :func:`load_datastack_config` — see
+    :func:`datastack_config_dirs`. The override dir merges on conflict
+    for *config content*; here it's strictly additive — the union of
+    stems across every location is what the SPA's picker offers.
 
     Returns a sorted list of unique datastack names with no caching: the
     operation is one `Path.iterdir()` per directory and runs at most once
@@ -721,11 +828,7 @@ def list_configured_datastacks() -> list[str]:
     times per session.
     """
     names: set[str] = set()
-    candidate_dirs: list[Path] = [_REPO_ROOT_CONFIG / "datastacks"]
-    extra_dir = current_app.config.get("DATASTACK_CONFIG_DIR")
-    if extra_dir:
-        candidate_dirs.append(Path(extra_dir))
-    for directory in candidate_dirs:
+    for directory in datastack_config_dirs():
         if not directory.is_dir():
             continue
         for entry in directory.iterdir():
@@ -735,32 +838,29 @@ def list_configured_datastacks() -> list[str]:
 
 
 def clear_datastack_config_cache() -> None:
-    _config_cache.clear()
-    _aligned_volume_config_cache.clear()
-    # `dcv_datastack_info_cache` is an app extension keyed off the live
-    # Flask app; clear it when an app context is available. Outside a
-    # request context (e.g. unit tests calling this helper directly) it's
-    # a no-op — there's nothing to clear.
+    """Clear every config-derived cache on the current Flask app."""
     try:
-        cache = current_app.extensions.get("dcv_datastack_info_cache")
-        if cache is not None:
-            cache.clear()
+        for extension_key in (
+            "dcv_datastack_config_cache",
+            "dcv_aligned_volume_config_cache",
+            "dcv_datastack_info_cache",
+        ):
+            cache = current_app.extensions.get(extension_key)
+            if cache is not None:
+                cache.clear()
     except RuntimeError:
         pass
 
 
-# Same caching pattern as `_config_cache` — stash mtime for hot-reload in dev,
-# but key by aligned_volume name (e.g. "minnie65_phase3") rather than datastack.
-_aligned_volume_config_cache: LRUCache = LRUCache(maxsize=64)
-
-
 def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfig:
-    """Resolve `aligned_volumes/<aligned_volume>.yaml`. Same lookup
-    pattern as `load_datastack_config`: `<_REPO_ROOT_CONFIG>/aligned_volumes/`
-    is checked first, `CDV_ALIGNED_VOLUME_CONFIG_DIR` last and wins on
-    conflict.
+    """Resolve `aligned_volumes/<aligned_volume>.yaml`. Same lookup and
+    **same deep-merge semantics** as :func:`load_datastack_config`: every
+    directory in :func:`aligned_volume_config_dirs` is read, the YAML
+    documents are deep-merged in path order (later wins per key, nested
+    mappings merge, lists replace), and the merged document is validated
+    once.
 
-    Aligned volumes with no YAML in either location fall back to schema
+    Aligned volumes with no YAML in any location fall back to schema
     defaults — i.e. no transform, no depth axis, no layer guides. That's the
     right behavior for any volume the deployment hasn't characterized yet
     (typical for non-cortex datasets), so callers don't have to special-case
@@ -769,24 +869,87 @@ def load_aligned_volume_config(aligned_volume: str | None) -> AlignedVolumeConfi
     if not aligned_volume:
         return AlignedVolumeConfig()
 
-    extra_dir = current_app.config.get("ALIGNED_VOLUME_CONFIG_DIR")
-    paths = [_REPO_ROOT_CONFIG / "aligned_volumes" / f"{aligned_volume}.yaml"]
-    if extra_dir:
-        paths.append(Path(extra_dir) / f"{aligned_volume}.yaml")
+    paths = [d / f"{aligned_volume}.yaml" for d in aligned_volume_config_dirs()]
 
     signature = _yaml_signature(paths)
-    cached = _aligned_volume_config_cache.get(aligned_volume)
-    if cached is not None and cached[1] == signature:
-        return cached[0]
+    cache = _require_config_cache("dcv_aligned_volume_config_cache")
+    hit = cache.get(aligned_volume)
+    if hit is not None:
+        (cached_cfg, cached_signature), _freshness = hit
+        if cached_signature == signature:
+            return cached_cfg
 
-    cfg = AlignedVolumeConfig()
+    merged: dict[str, Any] = {}
     for path in paths:
         if path.is_file():
             data: dict[str, Any] = yaml.safe_load(path.read_text()) or {}
             _warn_unknown_fields(AlignedVolumeConfig, data, path)
-            cfg = AlignedVolumeConfig.model_validate(data)
-    _aligned_volume_config_cache[aligned_volume] = (cfg, signature)
+            merged = _deep_merge(merged, data)
+    cfg = AlignedVolumeConfig.model_validate(merged)
+    cache.set(aligned_volume, (cfg, signature))
     return cfg
+
+
+def list_configured_aligned_volumes() -> list[str]:
+    """Names of every aligned volume that has a YAML in any of the
+    directories :func:`aligned_volume_config_dirs` reports. Used by
+    :func:`startup_config_report`; the runtime itself resolves aligned
+    volumes by name from CAVE's datastack info rather than by listing."""
+    names: set[str] = set()
+    for directory in aligned_volume_config_dirs():
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if entry.is_file() and entry.suffix == ".yaml":
+                names.add(entry.stem)
+    return sorted(names)
+
+
+def startup_config_report() -> dict:
+    """One-shot snapshot of what config discovery actually found.
+
+    Computed from exactly the same directory lists the request path uses
+    (:func:`datastack_config_dirs` / :func:`aligned_volume_config_dirs`),
+    so a startup log line built from this cannot disagree with what the
+    picker will offer. Intended to be logged once by ``create_app`` —
+    "which YAMLs did this pod actually pick up" is the first question
+    every misconfigured deployment raises.
+
+    Directories that do not exist are still listed (with the paths as
+    searched) — the absence is the interesting part.
+    """
+    return {
+        "datastack_dirs": [str(d) for d in datastack_config_dirs()],
+        "datastacks": list_configured_datastacks(),
+        "aligned_volume_dirs": [str(d) for d in aligned_volume_config_dirs()],
+        "aligned_volumes": list_configured_aligned_volumes(),
+        "feature_tables_base_uri": current_app.config.get("FEATURE_TABLES_BASE_URI"),
+    }
+
+
+def require_datastack_config(allow_empty: bool) -> None:
+    """Fail fast when no datastack YAML was found anywhere.
+
+    A pod with zero datastack YAMLs boots fine and serves an empty
+    picker, which reads to an operator as "the app is broken" rather than
+    "the config mount is missing." Unless ``allow_empty`` is true (wired
+    to ``CDV_ALLOW_EMPTY_CONFIG``, default false), refuse to start and say
+    which directories were searched and which env var to set.
+    """
+    if allow_empty:
+        return
+    if list_configured_datastacks():
+        return
+    dirs = datastack_config_dirs()
+    searched = ", ".join(str(d) for d in dirs) if dirs else "(no directories configured)"
+    raise RuntimeError(
+        "No datastack configuration found. Searched: "
+        f"{searched}. Set CDV_DATASTACK_CONFIG_DIR to the directory holding "
+        "your `<datastack>.yaml` files (and CDV_ALIGNED_VOLUME_CONFIG_DIR to "
+        "the sibling `aligned_volumes/` directory), or set "
+        "CDV_ALLOW_EMPTY_CONFIG=1 to boot with an empty datastack picker "
+        "anyway."
+    )
 
 
 def cached_datastack_info(datastack: str, client, *, stages=None) -> dict | None:
@@ -816,7 +979,9 @@ def cached_datastack_info(datastack: str, client, *, stages=None) -> dict | None
         if hit_layer is not None:
             value, _freshness, layer = hit_layer
             record_stage(
-                f"datastack_info_{layer}_hit", elapsed_ms, stages=stages,
+                f"datastack_info_{layer}_hit",
+                elapsed_ms,
+                stages=stages,
             )
             return value
     with timer("datastack_info_query", stages=stages):
@@ -929,6 +1094,7 @@ def version_timestamp(client, mat_version: int | str | None):
     so repeated calls within a request are essentially free.
     """
     from .keys import is_live
+
     if mat_version is None or is_live(mat_version):
         return None
     try:

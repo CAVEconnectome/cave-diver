@@ -21,8 +21,10 @@ from typing import TYPE_CHECKING
 
 from cachetools import TTLCache
 
+from .swr import SingleFlight
+
 if TYPE_CHECKING:
-    from .object_store import GcsObjectStore
+    from .object_store import DocumentObjectStore
 
 logger = logging.getLogger("cdv.cache.longlived")
 
@@ -39,18 +41,33 @@ class LonglivedRegistry:
     cache population are lock-free for the common path.
     """
 
-    def __init__(self, info_store: "GcsObjectStore | None", ttl_seconds: float):
+    def __init__(self, info_store: "DocumentObjectStore | None", ttl_seconds: float):
         self._store = info_store
         self._cache: TTLCache = TTLCache(maxsize=64, ttl=ttl_seconds)
         self._lock = threading.Lock()
+        self._single_flight = SingleFlight()
 
     def longlived_set(self, datastack: str) -> set[int]:
         """Return the set of long-lived mat versions for `datastack`.
         Empty set when the marker file is missing, parse fails, GCS is
         unreachable, or the registry isn't configured (no info_store).
+
+        The marker read is consulted from every cache-key construction
+        site, so a TTL rollover lands on many threads at once — the fetch
+        is single-flighted so that costs one GCS round-trip, not one per
+        in-flight request.
         """
         if self._store is None:
             return set()
+        with self._lock:
+            cached = self._cache.get(datastack)
+        if cached is not None:
+            return cached
+        result, _leader = self._single_flight.run(datastack, lambda: self._load(datastack))
+        return result
+
+    def _load(self, datastack: str) -> set[int]:
+        """Leader body: re-check under leadership, then fetch + store."""
         with self._lock:
             cached = self._cache.get(datastack)
         if cached is not None:
@@ -74,13 +91,13 @@ class LonglivedRegistry:
         try:
             data = self._store.get_json(filename)
         except Exception as exc:
-            # Defense in depth: GcsObjectStore.get_json swallows
-            # internally, but a custom / future store implementation
-            # might leak. Treating any exception here as "no marker
-            # found" keeps the request path safe.
+            # This boundary deliberately converts strict document-store
+            # failures into "no marker found" so cache routing stays safe.
             logger.warning(
                 "longlived_registry_fetch_failed datastack=%r: %s: %s",
-                datastack, type(exc).__name__, exc,
+                datastack,
+                type(exc).__name__,
+                exc,
             )
             return set()
         if not isinstance(data, dict):

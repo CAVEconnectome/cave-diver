@@ -140,7 +140,8 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     CDV_PORT=8000 \
     CDV_WORKERS=1 \
     CDV_THREADS=8 \
-    CDV_TIMEOUT=120
+    CDV_TIMEOUT=120 \
+    CDV_GRACEFUL_TIMEOUT=90
 
 EXPOSE 8000
 
@@ -160,6 +161,16 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # tini reaps zombies and forwards signals; gunicorn runs the WSGI app
 # factory directly. `--access-logfile -` sends access logs to stdout
 # alongside the structured timing logs from `services/timing.py`.
+#
+# `--access-logformat` overrides gunicorn's default, which logs `%(r)s`
+# — the full request line, query string included. middle-auth's login
+# redirect lands users on `...?middle_auth_token=<token>`, so the
+# default format writes live bearer tokens into the pod's stdout and
+# from there into whatever log aggregator the cluster ships to. This
+# format uses `%(U)s` (path only) plus the method and protocol
+# separately, which keeps the same information minus the query string.
+# The Python config installs a worker-exit hook that drains in-flight
+# revalidation work and flushes pending GCS cache writes.
 # `--worker-tmp-dir /dev/shm` sidesteps an old K8s perf cliff where
 # gunicorn's heartbeat file on a slow tmpfs caused worker timeouts.
 #
@@ -176,17 +187,20 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # `--timeout` defaults to 30s; bumped to CDV_TIMEOUT=120 because cold
 # CAVE round-trips on a heavily-connected neuron (synapse fetch ~5s
 # per direction + cell-type table fetch ~10-15s + soma table fetch
-# ~5-10s) can stack to 30s+ on the very first request after cache
-# warmup expiry. K8s pod-level timeouts (ingress idle timeout, etc.)
+# ~5-10s) can stack to 30s+ on the very first request against a cold
+# cache. K8s pod-level timeouts (ingress idle timeout, etc.)
 # should be configured to match or exceed this.
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["sh", "-c", "exec gunicorn \
+        --config python:cave_data_viewer.gunicorn_config \
         --bind 0.0.0.0:${CDV_PORT} \
         --workers ${CDV_WORKERS} \
         --worker-class gthread \
         --threads ${CDV_THREADS} \
         --timeout ${CDV_TIMEOUT} \
+        --graceful-timeout ${CDV_GRACEFUL_TIMEOUT} \
         --worker-tmp-dir /dev/shm \
         --access-logfile - \
+        --access-logformat '%(h)s %(l)s %(u)s %(t)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s \"%(a)s\"' \
         --error-logfile - \
         'cave_data_viewer.api:create_app()'"]

@@ -6,10 +6,10 @@ Three modes (see docs/scaffolder-pattern.md):
   - Non-interactive (--non-interactive): no prompts; missing required
     values error out.
 
-Each "feature block" (cell-id lookup, synapse overrides, decoration
-warmup, synapse warmup, feature explorer) has a yes/no toggle. Yes
-emits the block uncommented with placeholder values to fill in; no
-leaves the block commented as a template that documents what it does.
+Each "feature block" (cell-id lookup, synapse overrides, feature
+explorer) has a yes/no toggle. Yes emits the block uncommented with
+placeholder values to fill in; no leaves the block commented as a
+template that documents what it does.
 
 Companion to docs/setting-up-a-datastack.md.
 
@@ -23,8 +23,7 @@ Usage:
     # Non-interactive - every value supplied
     uv run python scripts/scaffold_datastack.py --non-interactive \\
         --datastack my_ds --live-enabled \\
-        --cell-id-lookup --decoration-warmup \\
-        --no-synapse-warmup --no-synapse-overrides \\
+        --cell-id-lookup --no-synapse-overrides \\
         --no-feature-explorer
 """
 
@@ -91,38 +90,6 @@ synapse:
       agg: median
 """
 
-_DECORATION_WARMUP_PROSE = """\
-# ---- decoration warmup ------------------------------------------------
-# Periodic refresh of whole-decoration-table caches at the latest valid
-# mat version. Set `startup_delay_seconds` to a few minutes in
-# autoscaling deployments so pod scale-up doesn't thunder into CAVE.
-"""
-
-_DECORATION_WARMUP_BODY = """\
-decoration_warmup:
-  enabled: true
-  tables:
-    - <CAVE CELL TYPE TABLE>
-  warm_soma_table: true
-  interval_seconds: 3600
-  startup_delay_seconds: 180
-"""
-
-_SYNAPSE_WARMUP_PROSE = """\
-# ---- synapse warmup ----------------------------------------------------
-# Warm synapse caches for cells named by a proofreading-status table.
-"""
-
-_SYNAPSE_WARMUP_BODY = """\
-synapse_warmup:
-  source:
-    table: <PROOFREADING STATUS TABLE>
-    root_id_column: pt_root_id
-    filters: {status_axon: "eq:true"}
-  max_cells: 2000
-  parallel_workers: 8
-"""
-
 _FEATURE_EXPLORER_PROSE = """\
 # ---- feature explorer -------------------------------------------------
 # Enable /explore for this datastack. The embedding catalog lives at
@@ -145,8 +112,6 @@ _BLOCK_TOGGLES: tuple[tuple[str, str, str, str], ...] = (
     # (attr, prompt, prose, body)
     ("cell_id_lookup", "Enable cell-id lookup block?", _CELL_ID_PROSE, _CELL_ID_BODY),
     ("synapse_overrides", "Enable synapse-table override block?", _SYNAPSE_OVERRIDE_PROSE, _SYNAPSE_OVERRIDE_BODY),
-    ("decoration_warmup", "Enable decoration-warmup block?", _DECORATION_WARMUP_PROSE, _DECORATION_WARMUP_BODY),
-    ("synapse_warmup", "Enable synapse-warmup block?", _SYNAPSE_WARMUP_PROSE, _SYNAPSE_WARMUP_BODY),
     ("feature_explorer", "Enable feature-explorer block?", _FEATURE_EXPLORER_PROSE, _FEATURE_EXPLORER_BODY),
 )
 

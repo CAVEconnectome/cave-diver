@@ -47,3 +47,12 @@ export const CONNECTIVITY_RECIPE_STRIP_PREFIXES = ["sel_"] as const;
 
 export const EXPLORER_RECIPE_STRIP_KEYS = ["mv", "from", "table"] as const;
 export const EXPLORER_RECIPE_STRIP_PREFIXES: readonly string[] = [];
+
+/** Table-browser strip list.
+ *
+ *  No prefixes: the `f_*` filter family IS the recipe's payload, so unlike
+ *  connectivity's `sel_` plot brushes it must survive. `buildRecipeLink`
+ *  preserves `window.location.pathname`, so the table name rides along in
+ *  the path for free. */
+export const TABLES_RECIPE_STRIP_KEYS = ["mv", "from"] as const;
+export const TABLES_RECIPE_STRIP_PREFIXES: readonly string[] = [];

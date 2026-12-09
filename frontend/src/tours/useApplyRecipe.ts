@@ -60,7 +60,7 @@ export function writePendingApplyExtras(
  * RecipeCard, Sidebar Recipes widget, future kinds). Dispatches via
  * the kind-specific adapter: parses the diff summary, confirms with
  * the user, applies via the adapter's applyToParams, and navigates
- * to the adapter's openRoute.
+ * to the adapter's openPath.
  *
  * Confirmation uses `window.confirm` for v1 (the plan accepted
  * "replace with confirmation" without specifying a component
@@ -69,7 +69,7 @@ export function writePendingApplyExtras(
  *
  * When the current URL lacks navigation context for the recipe's
  * kind (e.g. applying a connectivity recipe with no `?root=`
- * loaded), the function navigates to the adapter's openRoute with
+ * loaded), the function navigates to the adapter's openPath with
  * the recipe pre-applied — same UX as clicking "Open" on the
  * landing page. This way the user always gets the configured view,
  * never a silent no-op.
@@ -109,7 +109,7 @@ export function useApplyRecipe(): (recipe: Recipe) => void {
         if (mv) fresh.set("mv", mv);
         const openParams = adapter.applyToParams(fresh, recipe, onExtras);
         if (capturedExtras) writePendingApplyExtras(ds, recipe.kind, capturedExtras);
-        navigate(`${adapter.openRoute}?${openParams.toString()}`);
+        navigate(`${adapter.openPath(recipe)}?${openParams.toString()}`);
         return;
       }
 
@@ -120,7 +120,7 @@ export function useApplyRecipe(): (recipe: Recipe) => void {
         return;
       }
       if (capturedExtras) writePendingApplyExtras(ds, recipe.kind, capturedExtras);
-      navigate(`${adapter.openRoute}?${next.toString()}`);
+      navigate(`${adapter.openPath(recipe)}?${next.toString()}`);
     },
     [navigate, searchParams],
   );

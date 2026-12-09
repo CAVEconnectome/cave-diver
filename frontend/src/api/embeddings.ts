@@ -27,6 +27,25 @@ import type {
   ResolveRootsResponse,
 } from "./types";
 
+/**
+ * Garbage-collection window for the full-universe payloads.
+ *
+ * These responses are one array per cell in the feature table — hundreds
+ * of thousands of entries for the large tables — and the explorer mints a
+ * fresh cache entry per column, per channel binding, and per seed. With
+ * the TanStack default of `gcTime: Infinity` alongside `staleTime:
+ * Infinity`, every column a user ever touched stayed resident for the life
+ * of the tab; a long session browsing columns grew without bound.
+ *
+ * `staleTime: Infinity` stays — the data genuinely is immutable for a
+ * fixed (feature table, column, mat_version) tuple, so a cache hit is
+ * always correct. Only the *retention* changes: an entry with no mounted
+ * observer is released after ten minutes and refetched if the user comes
+ * back to it. Ten minutes comfortably covers "flip between two columns to
+ * compare" while releasing the long tail.
+ */
+const UNIVERSE_GC_TIME = 10 * 60 * 1000;
+
 const PATHS = {
   list: (ds: string) => `/api/v1/datastacks/${ds}/feature_tables`,
   scatter: (ds: string, ftId: string, embId: string) =>
@@ -153,6 +172,7 @@ export function useEmbeddingScatter(args: EmbeddingScatterArgs | null) {
     // Parquet content is pinned by URI; channel projections derived
     // from it are pinned by params; once fetched, no need to refetch.
     staleTime: Infinity,
+    gcTime: UNIVERSE_GC_TIME,
     // Keep the previous scatter on screen while a new channel / axis /
     // seed binding fetches, instead of flashing to the "Loading…"
     // placeholder. The stale colors show briefly until the new data
@@ -225,6 +245,7 @@ export function useCellList(args: CellListArgs | null) {
     // mat_version; 5 min keeps the SPA responsive across explorer
     // navigation while still reflecting a manifest swap reasonably fast.
     staleTime: 5 * 60 * 1000,
+    gcTime: UNIVERSE_GC_TIME,
   });
 }
 
@@ -290,6 +311,7 @@ export function useEmbeddingColumn(args: EmbeddingColumnArgs | null) {
     enabled:
       !!args && !!args.ds && !!args.featureTableId && !!args.column,
     staleTime: Infinity,
+    gcTime: UNIVERSE_GC_TIME,
   });
 }
 
@@ -429,12 +451,14 @@ export function useResolveRoots(args: ResolveRootsArgs | null) {
       ),
     enabled: !!args && !!args.ds && !!args.featureTableId && args.cellIds.length > 0,
     // Resolutions are immutable at a frozen mat_version — cell_id ↔
-    // root_id at a materialization can never change. Cache forever
-    // client-side; the server's L2 GCS cache makes the cross-user /
-    // cross-pod story symmetric. Live mode bypasses this hook via
-    // FeatureExplorer skipping the call when mv === "live".
+    // root_id at a materialization can never change, so a hit is always
+    // correct (`staleTime: Infinity`). Retention is bounded anyway: a
+    // lasso resolution is one entry per selected set and the sets are
+    // unbounded, while the server's L2 GCS cache makes a refetch after
+    // GC cheap. Live mode bypasses this hook via FeatureExplorer
+    // skipping the call when mv === "live".
     staleTime: Infinity,
-    gcTime: Infinity,
+    gcTime: UNIVERSE_GC_TIME,
   });
 }
 
@@ -530,6 +554,6 @@ export function useSeedSummary(args: SeedSummaryArgs | null) {
       args.matVersion !== "live" &&
       args.matVersion != null,
     staleTime: Infinity,
-    gcTime: Infinity,
+    gcTime: UNIVERSE_GC_TIME,
   });
 }

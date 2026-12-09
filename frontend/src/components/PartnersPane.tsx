@@ -125,6 +125,46 @@ export function PartnersPane({ ds, rootId, matVersion, bundle, decorationTables 
     both: unified.length,
   };
 
+  /**
+   * Partner-cap notice. The backend keeps the top `max_partners` by
+   * synapse count per direction; without a notice the tail silently
+   * vanishes and a user reading "23 partners" off a capped list draws a
+   * wrong conclusion.
+   *
+   * The "n more" count needs a pre-cap total. `summary.num_partners_*`
+   * carries it when the backend can supply one; when it's null we say
+   * the list is capped without inventing a number. The Both tab is
+   * truncated if either direction was.
+   */
+  const cap = bundle.partner_cap;
+  const capNotice = useMemo(() => {
+    if (!cap) return null;
+    const truncated =
+      tab === "out"
+        ? cap.truncated_out
+        : tab === "in"
+          ? cap.truncated_in
+          : cap.truncated_out || cap.truncated_in;
+    if (!truncated) return null;
+    const total =
+      tab === "out"
+        ? bundle.summary?.num_partners_out ?? null
+        : tab === "in"
+          ? bundle.summary?.num_partners_in ?? null
+          : null;
+    const shown = counts[tab];
+    const remaining = total != null && total > shown ? total - shown : null;
+    return (
+      <p className="partners-cap-notice" role="status">
+        Showing the top {cap.max_partners.toLocaleString()} partners by synapse
+        count
+        {remaining != null
+          ? `; ${remaining.toLocaleString()} more are not listed.`
+          : "; the rest are not listed."}
+      </p>
+    );
+  }, [cap, tab, bundle.summary, counts.out, counts.in, counts.both]);
+
   return (
     <div className="partners-pane">
       <div className="partners-tabs" role="tablist">
@@ -156,6 +196,8 @@ export function PartnersPane({ ds, rootId, matVersion, bundle, decorationTables 
           Both ({counts.both})
         </button>
       </div>
+
+      {capNotice}
 
       {tab === "out" && (
         <PartnersTable

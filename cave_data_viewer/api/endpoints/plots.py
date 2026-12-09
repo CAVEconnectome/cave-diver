@@ -1,8 +1,13 @@
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 
-from ..auth import auth_required, current_token, is_dev_bypass
-from ..cave import request_client
+from ..auth import auth_required, datastack_view_required
 from ..errors import ApiError
+from ._helpers import (
+    bind_request_context,
+    int_or_422,
+    make_request_client_factory,
+    raise_upstream_or_502,
+)
 from ..services.datastack_config import (
     aligned_volume_config_for,
     check_live_allowed,
@@ -11,7 +16,8 @@ from ..services.datastack_config import (
 )
 from ..services.embeddings import FeatureTableQuery, source_for as feature_source_for
 from ..services.neuron import NeuronQuery
-from ..services.plots import _parse_cells_param, load_plot_specs, resolve_plot
+from ..services.cell_filters import parse_cell_filters
+from ..services.plots import load_plot_specs, resolve_plot
 from ..services.spatial import build_spatial_provider
 from ..services.timing import timer
 
@@ -47,7 +53,7 @@ def list_plot_specs():
 
 
 @bp.route("/<ds>/plots/<spec_name>", methods=["POST"])
-@auth_required
+@datastack_view_required
 def make_plot(ds: str, spec_name: str):
     body = request.get_json(silent=True) or {}
     decoration_tables = body.get("decoration_tables") or []
@@ -88,9 +94,16 @@ def make_plot(ds: str, spec_name: str):
     # predicate are auto-added to decoration_tables so the user doesn't have
     # to also "show" them.
     try:
-        cell_filters = _parse_cells_param(request.args.get("cells"))
+        cell_filters = parse_cell_filters(request.args.get("cells"))
     except ValueError as exc:
         raise ApiError(422, "cells_invalid", str(exc)) from exc
+
+    bind_request_context(
+        ds,
+        mat_version,
+        plot_spec=spec_name,
+        root_id=str(body["root_id"]) if body.get("root_id") is not None else None,
+    )
 
     try:
         check_live_allowed(ds, mat_version)
@@ -115,20 +128,8 @@ def make_plot(ds: str, spec_name: str):
     ft_query: FeatureTableQuery | None = None
     spatial_provider = None
     with timer("plot_endpoint_setup"):
+        client_factory = make_request_client_factory(ds, mat_version)
         try:
-            token = current_token()
-            bypass = is_dev_bypass()
-            server_address = current_app.config["GLOBAL_SERVER_ADDRESS"]
-
-            def client_factory():
-                return request_client(
-                    datastack_name=ds,
-                    server_address=server_address,
-                    auth_token=token,
-                    dev_bypass=bypass,
-                    materialize_version=mat_version,
-                )
-
             client = client_factory()
         except ValueError as exc:
             raise ApiError(401, "no_auth_token", str(exc)) from exc
@@ -183,7 +184,9 @@ def make_plot(ds: str, spec_name: str):
             syn_cfg = resolve_synapse_config(av_cfg, cfg)
             nq = NeuronQuery(
                 client,
-                root_id=int(root_id),
+                # Caller-supplied JSON: a non-numeric `root_id` is a 422,
+                # not the 500 a bare `int()` here used to produce.
+                root_id=int_or_422(root_id, "root_id"),
                 datastack=ds,
                 mat_version=mat_version,
                 synapse_aggregation_rules=syn_cfg.aggregation_rules_for_neuron_query(),
@@ -206,6 +209,5 @@ def make_plot(ds: str, spec_name: str):
     except ValueError as exc:
         raise ApiError(422, "plot_invalid_request", str(exc)) from exc
     except Exception as exc:
-        raise ApiError(502, "plot_render_failed",
-                       f"Failed to render plot: {type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(exc, "plot_render_failed", "Failed to render plot")
     return jsonify(result)

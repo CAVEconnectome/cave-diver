@@ -19,7 +19,7 @@ import { useNglLink } from "../hooks/useNglLink";
 import type { ColumnGroup, PartnerRecord } from "../api/types";
 import { CopyIdsMenu } from "./CopyIdsMenu";
 import { OpenInExplorerButton } from "./OpenInExplorerButton";
-import { CopyableId, FilterInput, columnDisplayName, displayName, formatCell, inferKind, type ColumnKind } from "./tableColumns";
+import { CopyableId, FilterInput, bareColumnName, displayName, formatCell, inferKind, type ColumnKind } from "./tableColumns";
 
 interface Props {
   ds: string;
@@ -80,15 +80,6 @@ interface Props {
    *  "Reset visible" actions in the same bar as the count and CSV
    *  controls, instead of in a separate toolbar above the table. */
   extraActions?: ReactNode;
-}
-
-// Column key may be `<table>.<col>` (decoration table) or just `<col>` (intrinsic /
-// synapse / soma / cell_type). The bare name shown in the column header is the
-// segment after the first dot, or the whole key if there is no dot.
-function bareColumnName(key: string): string {
-  const i = key.indexOf(".");
-  const stripped = i >= 0 ? key.slice(i + 1) : key;
-  return columnDisplayName(stripped);
 }
 
 // Column visibility persistence — URL-state-first.

@@ -17,6 +17,16 @@ import os
 # triggered the api.auth import.
 os.environ["CDV_DEV_AUTH_BYPASS"] = "1"
 
+# The test suite ships no datastack YAMLs — every endpoint test either mocks
+# CAVE or exercises a config-free route, and the config-loading tests point
+# `DATASTACK_CONFIG_DIR` at a tmp_path of their own. `create_app()` otherwise
+# refuses to boot with an empty datastack picker (see
+# `services/datastack_config.require_datastack_config`), which is the right
+# production default and the wrong test default. Set as an env var rather
+# than a fixture override because tests call `create_app()` directly in a
+# dozen places.
+os.environ.setdefault("CDV_ALLOW_EMPTY_CONFIG", "1")
+
 import pytest
 
 

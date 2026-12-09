@@ -167,20 +167,37 @@ const SESSION_META = {
  * adapter just ignores `meta.extras.selection` here because we don't
  * supply it.
  */
-export function useSessionRecipe(kind: RecipeKind): void {
+export function useSessionRecipe(
+  kind: RecipeKind,
+  /** Adapter-specific state that isn't in the query string.
+   *
+   *  Only the `tables` kind needs this today: its table name is a path
+   *  segment, so without it the adapter's `urlHasContent` correctly
+   *  reports "nothing to save" and the whole hook would sit inert on
+   *  `/tables/:name`. Merged into `SESSION_META` for both the save and
+   *  the has-content probe.
+   *
+   *  Note the explorer deliberately does NOT pass its Selection bag here
+   *  — a session recipe restores an overlay, not a curated set. */
+  extras?: Record<string, unknown>,
+): void {
   const [params, setParams] = useSearchParams();
   const lastDsRef = useRef<string | null>(null);
   const adapter = adapterFor(kind);
+  // Stringified so a fresh object literal per render doesn't re-run the
+  // effect on every render.
+  const extrasKey = extras ? JSON.stringify(extras) : "";
 
   useEffect(() => {
     const ds = params.get("ds");
     if (!ds) return;
+    const meta = extras ? { ...SESSION_META, extras } : SESSION_META;
 
     const dsChanged = lastDsRef.current !== ds;
     lastDsRef.current = ds;
 
-    if (adapter.urlHasContent(params)) {
-      const recipe = adapter.parseFromUrl(params, SESSION_META);
+    if (adapter.urlHasContent(params, meta)) {
+      const recipe = adapter.parseFromUrl(params, meta);
       saveSessionRecipe(ds, kind, recipe);
       return;
     }
@@ -195,7 +212,9 @@ export function useSessionRecipe(kind: RecipeKind): void {
     }
 
     saveSessionRecipe(ds, kind, null);
-  }, [params, setParams, kind, adapter]);
+    // `extras` is intentionally absent; `extrasKey` is its stable identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params, setParams, kind, adapter, extrasKey]);
 }
 
 /** True when the saved recipe carries any non-empty field. Kept tiny

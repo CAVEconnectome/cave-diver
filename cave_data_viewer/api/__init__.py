@@ -1,18 +1,26 @@
+import logging
 import os
+import time
 from pathlib import Path
 
 from flask import Flask, send_from_directory
 from flask_cors import CORS
 
-from .auth import auth_required
+from .auth import auth_required, is_dev_bypass
 from .config import configure_app
 from .errors import register_error_handlers
 from .endpoints import api_bp
 from .json_provider import NumpyJSONProvider
 from .services.decoration import init_decoration_service
 from .services.longlived_registry import LonglivedRegistry
+from .services.observability import init_observability
+from .services.object_store import (
+    build_info_store,
+    build_l2_stores,
+    build_userdata_store,
+)
 from .services.recipe_registry import RecipeRegistry
-from .services.object_store import build_info_store, build_l2_stores, build_userdata_store
+from .services.revalidation import RevalidationExecutor
 from .services.request_state import init_request_state
 from .services.timing import init_timing
 
@@ -24,34 +32,134 @@ from .services.timing import init_timing
 # place so the prefix is a single source of truth.
 URL_PREFIX = "/cave-diver"
 
+SERVICE_NAME = "cave-diver"
+
+_STARTUP_LOG = logging.getLogger("cdv.startup")
+
 
 def create_app(config_overrides: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.json = NumpyJSONProvider(app)
     configure_app(app, overrides=config_overrides)
+    # First hook registered, so every later `before_request` (timing,
+    # request-state) already sees `g.request_id`, and every log record
+    # emitted from here on is structured JSON.
+    init_observability(app, service_name=SERVICE_NAME)
+    # Monotonic: `/stats` reports how long this *process* has been up, and
+    # wall-clock would jump under NTP correction.
+    app.extensions["dcv_started_at"] = time.monotonic()
     _wire_feature_tables_base_uri(app)
-    CORS(
-        app,
-        resources={f"{URL_PREFIX}/api/*": {"origins": app.config["CORS_ORIGINS"]}},
-        supports_credentials=True,
-    )
+    _report_startup_config(app)
+    _init_deployment_config_caches(app)
+    # Only install CORS when an operator explicitly listed origins.
+    # `supports_credentials=True` with a permissive/vestigial origin list
+    # is how a cookie-authenticated API leaks itself to any page that
+    # happens to be named; with no configured origins the SPA is
+    # same-origin anyway and no CORS headers should be emitted at all.
+    cors_origins = app.config.get("CORS_ORIGINS") or []
+    if cors_origins:
+        CORS(
+            app,
+            resources={f"{URL_PREFIX}/api/*": {"origins": cors_origins}},
+            supports_credentials=True,
+        )
     register_error_handlers(app)
     # Order matters:
     #   1. Longlived registry must be ready before any cache that uses
     #      retention-class resolution.
-    #   2. The L2 writer + per-cell cache instances must be built before
+    #   2. The shared catalog revalidator must exist before registries that
+    #      schedule dataset/manifest refreshes.
+    #   3. The L2 writer + per-cell cache instances must be built before
     #      `init_decoration_service`, which now consumes the shared
     #      `dcv_l2_writer` for its own L2-write fan-out.
     _init_longlived_registry(app)
-    app.extensions["dcv_recipe_registry"] = RecipeRegistry.from_env()
+    _init_catalog_revalidator(app)
+    app.extensions["dcv_recipe_registry"] = RecipeRegistry.from_app(app)
     _init_userdata_store(app)
     _init_l2_immutable_caches(app)
+    _init_cold_fetch_pool(app)
     init_decoration_service(app)
     init_timing(app)
     init_request_state(app)
     app.register_blueprint(api_bp, url_prefix=f"{URL_PREFIX}/api/v1")
     _register_spa(app)
     return app
+
+
+def _report_startup_config(app: Flask) -> None:
+    """Log one `startup_summary` record, then refuse to boot with no config.
+
+    Everything an operator asks in the first minute of a bad deploy —
+    which YAMLs did this pod find, is the L2 cache on, is auth bypassed,
+    how many workers — in one greppable JSON line, emitted before any
+    request can muddy the log. The `require_datastack_config` call runs
+    *after* the log line on purpose: when it raises, the line that says
+    which directories were searched is already out.
+    """
+    from .services.datastack_config import (
+        require_datastack_config,
+        startup_config_report,
+    )
+    from .. import __version__
+
+    # Configure caveclient's server-metadata cache before any client is
+    # built. Off unless enabled here, so scripts and tests importing the
+    # package are unaffected.
+    from .cave import configure_server_metadata_cache
+
+    metadata_cache = configure_server_metadata_cache()
+
+    with app.app_context():
+        report = startup_config_report()
+        bucket = app.config.get("GCS_CACHE_BUCKET")
+        _STARTUP_LOG.info(
+            "startup_summary",
+            extra={
+                "version": __version__,
+                "config": report,
+                "l2_cache": (
+                    f"gs://{bucket}/{app.config.get('GCS_CACHE_PREFIX') or ''}"
+                    if bucket
+                    else "disabled"
+                ),
+                "dev_auth_bypass": is_dev_bypass(),
+                "cors_origins": list(app.config.get("CORS_ORIGINS") or []),
+                "max_partners": app.config.get("MAX_PARTNERS"),
+                "cave_metadata_cache": metadata_cache,
+                "workers": os.environ.get("CDV_WORKERS"),
+                "threads": os.environ.get("CDV_THREADS"),
+            },
+        )
+        require_datastack_config(app.config["ALLOW_EMPTY_CONFIG"])
+
+
+def _init_deployment_config_caches(app: Flask) -> None:
+    """Create app-isolated caches for mtime-watched deployment YAML.
+
+    The loaders still validate file signatures on every access so edits are
+    visible without a restart. ``ImmutableCache`` supplies only the bounded,
+    locked LRU storage; the signature remains the freshness authority.
+    """
+    from .services.swr import ImmutableCache
+
+    app.extensions["dcv_datastack_config_cache"] = ImmutableCache(maxsize=64)
+    app.extensions["dcv_aligned_volume_config_cache"] = ImmutableCache(maxsize=64)
+
+
+def _init_catalog_revalidator(app: Flask) -> None:
+    """Own the deduplicating worker pool shared by mutable catalogs.
+
+    Feature-table manifests and dataset recipe overlays are both small,
+    operator-controlled GCS/file catalogs with identical SWR refresh needs.
+    Keeping one executor on ``app.extensions`` makes ownership explicit and
+    prevents either registry from creating per-request threads or a private
+    pool that other catalogs cannot reuse.
+    """
+    app.extensions["dcv_catalog_revalidator"] = RevalidationExecutor(
+        app,
+        max_workers=app.config["CATALOG_REVALIDATION_WORKERS"],
+        thread_name_prefix="cdv-catalog-reval",
+    )
 
 
 def _init_longlived_registry(app: Flask) -> None:
@@ -63,7 +171,32 @@ def _init_longlived_registry(app: Flask) -> None:
     info_store = build_info_store(app)
     ttl = float(app.config.get("LONGLIVED_VERSIONS_TTL_SECONDS", 300))
     app.extensions["dcv_longlived_registry"] = LonglivedRegistry(
-        info_store=info_store, ttl_seconds=ttl,
+        info_store=info_store,
+        ttl_seconds=ttl,
+    )
+
+
+def _init_cold_fetch_pool(app: Flask) -> None:
+    """One app-owned pool for request-path cold decoration fetches.
+
+    `lookup_decorations` used to build a fresh `ThreadPoolExecutor` per
+    request that had cold jobs, and abandon it (`shutdown(wait=False)`)
+    when a fetch wedged. Under a burst on a cold pod that is an unbounded
+    thread factory: every concurrent request spawns up to 8 more threads
+    with nothing capping the total. A single bounded pool makes the
+    concurrency a property of the process, and the single-flight in
+    `swr.py` means N requests for the same table now share one job
+    instead of each occupying a worker.
+
+    Size 8 matches the old per-request ceiling. No shutdown hook here:
+    `services/lifecycle.py` owns process teardown and drops this pool
+    (`cancel_futures=True`) between the revalidators and the L2 drain. An
+    abandoned cold fetch costs a cache entry, nothing more.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    app.extensions["dcv_cold_fetch_pool"] = ThreadPoolExecutor(
+        max_workers=8, thread_name_prefix="cdv-cold-fetch"
     )
 
 
@@ -105,11 +238,18 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     The shared `dcv_l2_writer` is consumed by every `LayeredSwrCache`
     in the app (the three here, plus `DecorationService`'s four). One
     executor for all L2 writes — cleaner shutdown semantics
-    (`tools/warm_cache._drain_l2_writer` waits on the single writer)
-    and no executor proliferation as new cache kinds get added.
+    (`services/lifecycle.py::_drain_l2_writer` waits on the single
+    writer, with a deadline) and no executor proliferation as new cache
+    kinds get added.
+
+    The writer is a `BoundedExecutor`, not a plain pool: each queued job
+    closes over a whole DataFrame, so an unbounded queue turns a GCS
+    slowdown into unbounded memory growth. Past `max_queue` the write is
+    dropped and counted — an L2 write is an optimization, and the next
+    request refetches.
     """
-    from concurrent.futures import ThreadPoolExecutor
     from .services.cache_lifecycle import retention_class_for
+    from .services.executors import BoundedExecutor
     from .services.swr import (
         ImmutableCache,
         LayeredImmutableCache,
@@ -118,9 +258,16 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     )
 
     l2 = build_l2_stores(app)
+    # One graph per app. DecorationService consumes these exact adapters
+    # instead of rebuilding an equivalent graph (and therefore another set
+    # of lazy GCS clients) during its own initialization.
+    app.extensions["dcv_l2_stores"] = l2
     if l2:
-        app.extensions["dcv_l2_writer"] = ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="cdv-l2-write"
+        app.extensions["dcv_l2_writer"] = BoundedExecutor(
+            max_workers=4,
+            max_queue=64,
+            thread_name_prefix="cdv-l2-write",
+            label="l2_writer",
         )
     else:
         app.extensions["dcv_l2_writer"] = None
@@ -189,12 +336,12 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     # NOT GCS/L2-backed. Unlike the caches above (which mirror expensive
     # CAVE query results that have no bucket-resident source), an embedding
     # frame's source IS a static GCS parquet, co-located in-region with the
-    # server. An L2 mirror would just be a second — and, pickled, usually
-    # larger — bucket copy of an already-fast read, for the marginal gain
+    # server. An L2 mirror would just be a second — and, re-serialized,
+    # usually larger — bucket copy of an already-fast read, for the marginal gain
     # of skipping a parquet parse. So: keep the per-pod parsed-DataFrame
     # cache, skip GCS. Immutable per (cache_ds, feature_table_id,
     # parquet_uri); a repoint to a new parquet routes to a fresh entry.
-    # Entries are full pickled DataFrames (single-digit MB up to ~200MB
+    # Entries are full in-memory DataFrames (single-digit MB up to ~200MB
     # for a 500k-row embedding), so maxsize is conservative.
     app.extensions["dcv_embedding_frame_cache"] = ImmutableCache(maxsize=32)
 
@@ -212,9 +359,9 @@ def _init_l2_immutable_caches(app: Flask) -> None:
     # round-trip per datastack — sub-200ms — to refill.
     #
     # Materialization-version-dependent metadata (the `versions` list,
-    # per-mat-version table list) lives on the short-TTL `table_meta_cache`
-    # in `caches.py` instead — those genuinely shift on the order of hours
-    # as new materializations roll over.
+    # per-mat-version table list) lives on the short-TTL
+    # `dcv_table_meta_cache` app extension below — those genuinely shift on
+    # the order of hours as new materializations roll over.
     soft_info = app.config["CACHE_INFO_TTL_SECONDS"]
     app.extensions["dcv_datastack_info_cache"] = SwrCache(
         soft_ttl=soft_info,
@@ -236,6 +383,17 @@ def _init_l2_immutable_caches(app: Flask) -> None:
         soft_ttl=soft_manifest,
         hard_ttl=hard_manifest,
         maxsize=64,
+    )
+
+    # Short-lived CAVE table/version/view metadata. App-owned rather than a
+    # module singleton so separate Flask apps cannot share entries or inherit
+    # whichever TTL the first app happened to configure. Equal soft/hard TTLs
+    # preserve the old strict-expiry behavior (no stale serving/revalidation).
+    table_meta_ttl = app.config["CACHE_TABLE_META_TTL_SECONDS"]
+    app.extensions["dcv_table_meta_cache"] = SwrCache(
+        soft_ttl=table_meta_ttl,
+        hard_ttl=table_meta_ttl,
+        maxsize=512,
     )
 
     # Standardized feature-matrix cache. L1-only, immutable: a
@@ -279,18 +437,27 @@ def _wire_feature_tables_base_uri(app: Flask) -> None:
     `(datastack,)` because the URI is a deterministic function of
     this value + the datastack name.
 
-    Default: `<_REPO_ROOT_CONFIG>/` as a file:// URI. In Docker
-    images this resolves to /app/config/ (the bind-mount target);
-    in a source install to <repo>/config/. The directory need not
-    exist at boot — an empty / missing dir produces an empty
-    manifest, which is the correct behavior under the "no bundled
+    Default: the same repo-root config bundle the datastack YAML loader
+    searches, as a `file://` URI — resolved through
+    :func:`services.datastack_config._repo_root_config_dir`, which only
+    accepts the directory when it carries a `datastacks/` subdirectory.
+    That gate is what keeps a wheel install from pointing the feature-table
+    catalog at a stray `site-packages/config` belonging to some other
+    distribution. When the gate rejects it, fall back to the Docker
+    bind-mount target `/app/config/`, which is where a deployed image's
+    config lives even before the mount is populated.
+
+    The directory need not exist at boot — an empty / missing dir produces
+    an empty manifest, which is the correct behavior under the "no bundled
     defaults" policy. Override at deploy time for production
     (`gs://<bucket>/`) or alternate bind-mount layouts.
     """
     base_uri = os.environ.get("CDV_FEATURE_TABLES_BASE_URI")
     if not base_uri:
-        from .services.datastack_config import _REPO_ROOT_CONFIG
-        base_uri = f"file://{_REPO_ROOT_CONFIG}/"
+        from .services.datastack_config import _repo_root_config_dir
+
+        root = _repo_root_config_dir() or Path("/app/config")
+        base_uri = f"file://{root}/"
     if not base_uri.endswith("/"):
         base_uri += "/"
     app.config["FEATURE_TABLES_BASE_URI"] = base_uri

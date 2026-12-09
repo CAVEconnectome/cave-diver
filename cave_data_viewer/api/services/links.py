@@ -21,6 +21,7 @@ import yaml
 from flask import current_app
 from pydantic import BaseModel, Field, ValidationError
 
+from ..errors import ApiError
 from . import state as ngl
 from .neuron import NeuronQuery
 
@@ -86,6 +87,84 @@ def _load_dir(path: Path, out: dict[str, LinkTemplate]) -> None:
 # that returns the right pair based on `is_live(nq.mat_version)`.
 _DEFAULT_SEGMENTS_COLUMNS: tuple[str, str] = ("pre_pt_root_id", "post_pt_root_id")
 
+# Ceiling on point annotations across both synapse layers of one link.
+# Each annotation is a JSON object with a 3-vector and two int64 segment
+# ids, so 25k is a few MB of state — already past what the CAVE state
+# server wants to store and what Neuroglancer renders comfortably. A
+# neuron with more synapses than this is rare but real (large
+# excitatory cells in minnie65), and the previous behavior was to build
+# every one of them, hand the state server a huge document, and time
+# out. Sampling keeps the link usable and honest: the response says it
+# was sampled and how many there were.
+_MAX_LINK_ANNOTATIONS = 25_000
+
+# Fixed so the same request yields the same link. A link that renders a
+# different random subset on every click is not a shareable artifact.
+_ANNOTATION_SAMPLE_SEED = 0
+
+
+def _cap_annotations(
+    df_in: pd.DataFrame | None, df_out: pd.DataFrame | None
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None, int, bool]:
+    """Uniformly subsample both synapse frames to `_MAX_LINK_ANNOTATIONS`.
+
+    The budget is split proportionally, so a cell whose synapses are 80%
+    inputs keeps that ratio in the sampled link. Sampling is
+    index-sorted afterwards to preserve the partner-contiguous ordering
+    `_resolve_dataframes` established.
+    """
+    n_in = 0 if df_in is None else int(len(df_in))
+    n_out = 0 if df_out is None else int(len(df_out))
+    total = n_in + n_out
+    if total <= _MAX_LINK_ANNOTATIONS:
+        return df_in, df_out, total, False
+
+    def _take(df: pd.DataFrame | None, n: int, budget: int) -> pd.DataFrame | None:
+        if df is None or n == 0:
+            return df
+        if budget <= 0:
+            return df.iloc[0:0]
+        if budget >= n:
+            return df
+        return df.sample(n=budget, random_state=_ANNOTATION_SAMPLE_SEED).sort_index()
+
+    budget_in = int(round(_MAX_LINK_ANNOTATIONS * (n_in / total)))
+    budget_out = _MAX_LINK_ANNOTATIONS - budget_in
+    return (
+        _take(df_in, n_in, budget_in),
+        _take(df_out, n_out, budget_out),
+        total,
+        True,
+    )
+
+
+def _coerce_partner_ids(
+    selected_partner_ids: list[str] | list[int] | None,
+) -> list[int] | None:
+    """Caller-supplied ``query.selected_partner_ids`` → ``list[int]``.
+
+    Validated up front, and with an explicit ``ApiError(422)``, because
+    every caller of :func:`resolve_link` wraps it in a broad
+    ``except Exception`` that reports 502 ``link_render_failed``. A bare
+    ``int(x)`` on a malformed id therefore used to be reported to the
+    client as "CAVE is broken" when the only thing broken was the request
+    body. Endpoints re-raise :class:`ApiError` ahead of that broad except
+    so this status survives.
+    """
+    if not selected_partner_ids:
+        return None
+    coerced: list[int] = []
+    for raw in selected_partner_ids:
+        try:
+            coerced.append(int(raw))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(
+                422,
+                "invalid_partner_id",
+                f"selected_partner_ids entry is not an integer: {raw!r}",
+            ) from exc
+    return coerced
+
 
 def resolve_link(
     *,
@@ -96,11 +175,20 @@ def resolve_link(
     spelunker_url: str,
 ) -> dict:
     """Compose a Neuroglancer state for `template` and render it to a URL."""
-    selected_int_ids = (
-        [int(x) for x in selected_partner_ids] if selected_partner_ids else None
-    )
+    selected_int_ids = _coerce_partner_ids(selected_partner_ids)
 
     df_in, df_out = _resolve_dataframes(nq, template, selected_int_ids)
+    df_in, df_out, annotations_total, annotations_truncated = _cap_annotations(
+        df_in, df_out
+    )
+    if annotations_truncated:
+        logger.info(
+            "link annotations sampled: total=%d cap=%d root_id=%s template=%s",
+            annotations_total,
+            _MAX_LINK_ANNOTATIONS,
+            nq.root_id,
+            template.name,
+        )
 
     # Pin segments. The focal (queried) neuron is always pinned and colored
     # white so it's visually distinct from any partner segments — useful even
@@ -145,7 +233,12 @@ def resolve_link(
         shorten=template.shorten,
         client=client,
     )
-    return {"url": url, "shortened": shortened}
+    return {
+        "url": url,
+        "shortened": shortened,
+        "annotations_total": annotations_total,
+        "annotations_truncated": annotations_truncated,
+    }
 
 
 def _resolve_dataframes(

@@ -649,6 +649,13 @@ h1, h2, h3, h4, h5, h6 {
   color: var(--warn);
   border: 1px solid #f0d784;
 }
+/* The refresh never landed. Same warn palette as `pending` but without the
+   spinner — nothing is in flight any more; it's an advisory, not progress. */
+.reval-badge.stale {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid #f0d784;
+}
 .reval-badge.done {
   color: var(--ok);
   background: var(--ok-bg);
@@ -2482,6 +2489,63 @@ h1, h2, h3, h4, h5, h6 {
 .partners .group-row .group-boolean     { background: var(--cat-5-bg); color: #6a3a4a; }
 .partners .group-row .group-demoted     { background: var(--surface-2); color: var(--muted); }
 
+/* Attached annotation tables. One shared accent rather than a per-table
+   colour: the point of the group header is "these columns came from
+   somewhere else", and the table name in the header carries the identity. */
+.partners .group-row .group-attached {
+  background: var(--cat-6-bg, var(--cat-2-bg));
+  color: #4a4a7a;
+}
+/* An attachment whose snapshot failed to load. Its columns are omitted
+   rather than blank, and the header says so. */
+.partners .group-row .group-attached.degraded {
+  background: var(--warn-bg, #fdf6e3);
+  color: var(--warn-fg, #8a6d1f);
+}
+
+/* A recoverable prompt, not a failure. Amber rather than the error red:
+   the request was refused because the app needs one more choice from the
+   user, and the control to make that choice is right above. */
+.notice {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn);
+  border-radius: 4px;
+  padding: 8px 12px;
+  margin: 8px 0;
+  max-width: 70ch;
+}
+
+/* Filter cell for a merged column: a pointer to the "Merged filter" menu
+   rather than a second, client-only control that would disagree with it. */
+.partners th.merged-filter-cell .hint {
+  font-size: 10px;
+  white-space: nowrap;
+  opacity: 0.75;
+  cursor: help;
+}
+
+/* Attach-tables control row, between the metadata banner and the action bar. */
+.table-attach-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 8px 0 4px;
+}
+
+.table-attach-row .join-column-picker {
+  font-size: 12px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.table-attach-row .join-column-picker select {
+  font-size: 12px;
+}
+
 .partners th button.sortable {
   background: transparent;
   border: 0;
@@ -2800,10 +2864,25 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 
 .completeness-pill.completeness-partial-unfiltered,
-.completeness-pill.completeness-partial-filtered {
+.completeness-pill.completeness-partial-filtered,
+.completeness-pill.completeness-partial-scanned {
   background: var(--warn-bg);
   color: var(--warn);
   border: 1px solid var(--warn);
+}
+
+/* A merged-column predicate applied to a capped scan. Amber like the other
+   partial states, but dashed: the row count here is weaker still — not even
+   a lower bound on the total, because the predicate ran after truncation. */
+.completeness-pill.completeness-partial-scanned {
+  border-style: dashed;
+}
+
+/* An attached table failed to load. Orthogonal to partial-ness: the rows
+   may be complete while a merged column is absent, so this is an added
+   marker rather than a state of its own. */
+.completeness-pill.is-degraded {
+  box-shadow: inset 0 0 0 1px var(--warn);
 }
 
 /* Small "partial" annotation appended to the action-bar "all loaded" button
@@ -6253,3 +6332,153 @@ details.tour-section > summary > h4 {
   to { transform: rotate(360deg); }
 }
 .sidebar-examples-link a:hover { text-decoration: underline; }
+
+/* ---- Global connection banners -------------------------------------------
+   Fixed to the top of the viewport, above every panel, because the two
+   conditions they report (session gone, upstream down) invalidate whatever
+   the user is looking at. They stack vertically when both are up — auth
+   first, since re-authenticating is the prerequisite for anything else.
+   Semantic colors, not the app accent: --error for lost auth (nothing will
+   work until it's fixed), --warn for an upstream outage (transient). */
+.global-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px 16px;
+  font-size: 13px;
+  line-height: 1.4;
+  border-bottom: 1px solid;
+}
+/* Second banner sits below the first when both are visible. */
+.global-banner + .global-banner {
+  top: 37px;
+}
+.global-banner.auth {
+  background: #fdecea;
+  border-color: var(--error);
+  color: var(--error);
+}
+.global-banner.upstream {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.global-banner-text {
+  font-weight: var(--fw-label);
+}
+/* Backend correlation id for the failing request. Deliberately quiet —
+   it's for quoting in a bug report, not for reading. Monospace because
+   it gets transcribed by hand. */
+.global-banner-request-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.75;
+}
+.global-banner-action {
+  background: var(--panel);
+  border: 1px solid currentColor;
+  border-radius: var(--r-md);
+  color: inherit;
+  font-size: 12px;
+  font-weight: var(--fw-label);
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.global-banner-action:hover {
+  background: transparent;
+}
+.global-banner-dismiss {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.global-banner-dismiss:hover {
+  border-color: currentColor;
+}
+
+/* ---- Error boundary fallback ---------------------------------------------
+   Deliberately compact and inert-looking: it fills the slot the broken
+   panel occupied so the surrounding layout doesn't reflow, but it doesn't
+   compete for attention with the panels that still work. */
+.error-boundary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 16px;
+  margin: 8px;
+  background: var(--panel);
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  color: var(--muted);
+  font-size: 13px;
+}
+.error-boundary-message {
+  margin: 0;
+  color: var(--fg);
+  font-weight: var(--fw-label);
+}
+.error-boundary-detail {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.error-boundary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.error-boundary-actions button {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  color: var(--fg);
+  font-size: 12px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.error-boundary-actions button:hover {
+  border-color: var(--accent);
+}
+.error-boundary-actions .error-boundary-link {
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  text-decoration: underline;
+  padding-left: 0;
+}
+
+/* ---- Truncation notices --------------------------------------------------
+   One-liners that say "what you see is a subset". Muted so they read as a
+   caveat on the data rather than an error, but always present above the
+   affected surface — a silently capped list is a wrong conclusion waiting
+   to happen. */
+.partners-cap-notice {
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  background: var(--warn-bg);
+  border-left: 2px solid var(--warn);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  color: var(--warn);
+  font-size: 12px;
+}
+.identity-ngl-note {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: help;
+}

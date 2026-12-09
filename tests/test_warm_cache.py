@@ -1,13 +1,11 @@
 """Tests for `cdv-warm-cache` (the CLI in tools/warm_cache.py).
 
-The actual CAVE round-trip and GCS round-trip are skipped — those are
-covered by the smoke tests in `test_object_store.py` and the user's
-manual loop. Here we exercise the orchestration:
-
-- Marker-file merge upserts the target version while preserving others
-- Refusal path when retention != longlived without --force
-- --dry-run prints the cell list and skips warming
-- The L2 writer is drained before exit
+The tool has one job: write the long-lived-versions marker file into the
+GCS cache bucket. The GCS round-trip itself is covered by the smoke tests
+in `test_object_store.py`; here we exercise the merge orchestration —
+upserting the target version while preserving others, honouring the
+cache-namespace alias, and failing loudly rather than reporting a success
+it didn't achieve.
 """
 
 from __future__ import annotations
@@ -17,14 +15,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cave_data_viewer.tools.warm_cache import (
-    _format_elapsed,
-    _update_marker_file,
-    WarmResults,
-)
+from cave_data_viewer.api.services.blob_store import BlobStoreError
+from cave_data_viewer.tools.warm_cache import _update_marker_file
 
 
 # --- Marker-file merge tests --------------------------------------------------
+
 
 def _make_app_with_info_store():
     """Build a minimal stand-in for the Flask app that our marker-file
@@ -45,7 +41,9 @@ def test_marker_file_creates_initial_entry_when_file_missing():
     fake_store.get_json.return_value = None  # missing file
 
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires="2028-01-15",
+        datastack="ds_x",
+        mat_version=1764,
+        expires="2028-01-15",
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -72,11 +70,17 @@ def test_marker_file_upserts_target_version_preserving_others():
         "datastack": "ds_x",
         "longlived_versions": [
             {"version": 1500, "marked_at": "2025-01-01T00:00:00Z"},
-            {"version": 1764, "marked_at": "2025-06-01T00:00:00Z", "expires_at": "2027-06-01"},
+            {
+                "version": 1764,
+                "marked_at": "2025-06-01T00:00:00Z",
+                "expires_at": "2027-06-01",
+            },
         ],
     }
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires="2028-01-15",
+        datastack="ds_x",
+        mat_version=1764,
+        expires="2028-01-15",
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -102,7 +106,9 @@ def test_marker_file_appends_new_version_in_sorted_order():
         "longlived_versions": [{"version": 2000, "marked_at": "..."}],
     }
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1500, expires=None,
+        datastack="ds_x",
+        mat_version=1500,
+        expires=None,
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -121,7 +127,9 @@ def test_marker_file_uses_cache_ds_for_filename_and_datastack_field():
     fake_store = MagicMock()
     fake_store.get_json.return_value = None
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires=None,
+        datastack="ds_x",
+        mat_version=1764,
+        expires=None,
     )
     with patch(
         "cave_data_viewer.api.services.object_store.build_info_store",
@@ -139,33 +147,71 @@ def test_marker_file_exits_when_bucket_unconfigured():
     app = MagicMock()
     app.config = {"GCS_CACHE_BUCKET": None}
     args = argparse.Namespace(
-        datastack="ds_x", mat_version=1764, expires=None,
+        datastack="ds_x",
+        mat_version=1764,
+        expires=None,
     )
-    with patch(
-        "cave_data_viewer.api.services.object_store.build_info_store",
-        return_value=None,
-    ), pytest.raises(SystemExit) as exc_info:
+    with (
+        patch(
+            "cave_data_viewer.api.services.object_store.build_info_store",
+            return_value=None,
+        ),
+        pytest.raises(SystemExit) as exc_info,
+    ):
         _update_marker_file(app, args, cache_ds="ds_x")
     assert exc_info.value.code == 5
 
 
-# --- Result formatting --------------------------------------------------------
+def test_marker_file_does_not_report_success_when_write_fails(capsys):
+    app = _make_app_with_info_store()
+    fake_store = MagicMock()
+    fake_store.get_json.return_value = None
+    fake_store.set_json.side_effect = BlobStoreError("GCS unavailable")
+    args = argparse.Namespace(datastack="ds_x", mat_version=1764, expires=None)
 
-def test_format_elapsed_under_a_minute_uses_seconds():
-    assert _format_elapsed(43.7) == "43.7s"
+    with (
+        patch(
+            "cave_data_viewer.api.services.object_store.build_info_store",
+            return_value=fake_store,
+        ),
+        pytest.raises(BlobStoreError),
+    ):
+        _update_marker_file(app, args, cache_ds="ds_x")
+
+    assert "[mark]" not in capsys.readouterr().out
 
 
-def test_format_elapsed_minutes_seconds():
-    assert _format_elapsed(125.0) == "2m05s"
+# --- CLI surface --------------------------------------------------------------
 
 
-def test_format_elapsed_hours():
-    assert _format_elapsed(3725.0) == "1h02m"
+def test_cli_exposes_no_warming_flags():
+    """The warming pass (and with it the service-account CAVE credential
+    it needed) is gone; only the marker-file knobs remain."""
+    from cave_data_viewer.tools.warm_cache import _parse_args
+
+    args = _parse_args(["--datastack", "ds_x", "--mat-version", "1764"])
+    assert vars(args) == {
+        "datastack": "ds_x",
+        "mat_version": 1764,
+        "expires": None,
+    }
 
 
-def test_warm_results_default_state_is_clean():
-    r = WarmResults()
-    assert r.cells_warmed == 0
-    assert r.cells_failed == 0
-    assert r.failures == []
-    assert r.elapsed_s == 0.0
+def test_marking_never_constructs_a_cave_client():
+    """No CAVE credential exists service-side. Marking is GCS-only, so an
+    accidental CAVE import creeping back into this path is a regression."""
+    import cave_data_viewer.api.cave as cave_mod
+    from cave_data_viewer.tools.warm_cache import main
+
+    fake_store = MagicMock()
+    fake_store.get_json.return_value = None
+
+    with (
+        patch.object(cave_mod, "CAVEclient", side_effect=AssertionError("no CAVE")),
+        patch(
+            "cave_data_viewer.api.services.object_store.build_info_store",
+            return_value=fake_store,
+        ),
+    ):
+        assert main(["--datastack", "ds_x", "--mat-version", "1764"]) == 0
+    fake_store.set_json.assert_called_once()

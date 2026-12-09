@@ -61,18 +61,27 @@ const HAND_PINNED_CATEGORIES = new Set(["cell_type", "classification_system", "v
 
 const NUMBER_INFERENCE_SAMPLE = 50;
 
-function bareName(col: string): string {
+/** Strip a `<table>.` prefix off a merged column key, returning the raw
+ *  column name. Splits on the *first* dot: the backend builds merged keys as
+ *  `f"{table}.{col}"` where `col` matches `_COLUMN_NAME_RE` (no dots), so
+ *  everything after the first dot is the column even when a CAVE table name
+ *  itself contains dots.
+ *
+ *  This is the raw form. For a header label, use `bareColumnName` in
+ *  `components/tableColumns.tsx`, which additionally applies
+ *  `columnDisplayName`. */
+export function bareColumnKey(col: string): string {
   const i = col.indexOf(".");
   return i >= 0 ? col.slice(i + 1) : col;
 }
 
 function isIdShaped(col: string): boolean {
-  const bare = bareName(col);
+  const bare = bareColumnKey(col);
   return col === "id" || /_id$/.test(col) || bare === "id" || /_id$/.test(bare);
 }
 
 export function classify(col: string, rows: Record<string, unknown>[]): ColumnProfile {
-  const bare = bareName(col);
+  const bare = bareColumnKey(col);
   const idShaped = isIdShaped(col);
 
   // Walk the column accumulating distinct values + numeric counts. Early

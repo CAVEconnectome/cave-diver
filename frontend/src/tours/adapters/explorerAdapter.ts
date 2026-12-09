@@ -80,7 +80,7 @@ const EXPLORER_FIELDS: readonly ExplorerField[] = [
 
 export const explorerAdapter: RecipeKindAdapter<ExplorerRecipe> = {
   kind: "explorer",
-  openRoute: "/explore",
+  openPath: () => "/explore",
 
   parseFromUrl(params, meta) {
     const extras = meta.extras ?? {};
@@ -143,21 +143,16 @@ export const explorerAdapter: RecipeKindAdapter<ExplorerRecipe> = {
   },
 
   toYaml(recipe) {
-    // NOTE: Only fields meaningful for re-import are listed here. Server-set
-    // metadata (version, tags, saved_at) is intentionally omitted from YAML
-    // export — if you add a new user-facing field to ExplorerRecipe, add it
-    // to this object too or it will silently drop on download.
+    // Emit the same one-recipe-per-file document RecipeRegistry consumes.
+    // Server-only metadata (tags, saved_at) stays out of the deployment file.
     return yamlDump(
       {
-        recipes: [
-          {
-            id: recipe.id,
-            kind: recipe.kind,
-            title: recipe.title,
-            description: recipe.description ?? undefined,
-            explorer: stripUndefined(recipe.explorer as Record<string, unknown>),
-          },
-        ],
+        version: 1,
+        kind: recipe.kind,
+        id: recipe.id,
+        title: recipe.title,
+        description: recipe.description ?? undefined,
+        explorer: stripUndefined(recipe.explorer as Record<string, unknown>),
       },
       { schema: JSON_SCHEMA, sortKeys: false, lineWidth: 120 },
     );

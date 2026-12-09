@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ..categorical import (
@@ -133,20 +134,52 @@ def compute_scatter(
     )
     size_block = _size_block(size_col=size_col, frame=frame)
 
+    source_ds_values, source_ds_codes = _dictionary_encode(frame[SOURCE_DS_COLUMN])
+
     return {
         "cell_ids": stringify_cell_ids(frame),
-        "source_ds": [str(v) for v in frame[SOURCE_DS_COLUMN].tolist()],
-        "x": [
-            None if pd.isna(v) else float(v) for v in frame[x_col].tolist()
-        ],
-        "y": [
-            None if pd.isna(v) else float(v) for v in frame[y_col].tolist()
-        ],
+        # Dictionary-encoded rather than one string per row: the tag is
+        # the cell's home datastack, so a 94k-row single-ds universe was
+        # shipping 94k copies of the same string. `source_ds_values` is
+        # the distinct set; `source_ds_codes[i]` indexes into it.
+        "source_ds_values": source_ds_values,
+        "source_ds_codes": source_ds_codes,
+        "x": _nullable_float_list(frame[x_col]),
+        "y": _nullable_float_list(frame[y_col]),
         "axes": {"x": x_col, "y": y_col},
         "color": color_block,
         "size": size_block,
         "n_cells": int(len(frame)),
     }
+
+
+def _dictionary_encode(series: pd.Series) -> tuple[list[str], list[int]]:
+    """Split a string column into (distinct values, per-row index)."""
+    categorical = series.astype(str).astype("category")
+    return (
+        [str(v) for v in categorical.cat.categories.tolist()],
+        categorical.cat.codes.astype("int64").tolist(),
+    )
+
+
+def _nullable_float_list(series: pd.Series) -> list[float | None]:
+    """`[None if pd.isna(v) else float(v) for v in series]`, vectorized.
+
+    The comprehension called `pd.isna` once per element — a Python-level
+    dispatch per point, three times over (x, y, and each channel block)
+    on frames of ~100k rows.
+    """
+    numeric = pd.to_numeric(series, errors="coerce").to_numpy(dtype="float64")
+    boxed = numeric.astype(object)
+    boxed[np.isnan(numeric)] = None
+    return boxed.tolist()
+
+
+def _nullable_str_list(series: pd.Series) -> list[str | None]:
+    """`[None if pd.isna(v) else str(v) for v in series]`, vectorized."""
+    boxed = series.astype(str).to_numpy(dtype=object)
+    boxed[series.isna().to_numpy()] = None
+    return boxed.tolist()
 
 
 def _color_block(
@@ -165,9 +198,7 @@ def _color_block(
         return {
             "column": color_col,
             "kind": "numeric",
-            "values": [
-                None if pd.isna(v) else float(v) for v in series.tolist()
-            ],
+            "values": _nullable_float_list(series),
         }
     table_name = color_col.split(".", 1)[0] if "." in color_col else None
     bare_col = color_col.split(".", 1)[1] if "." in color_col else color_col
@@ -193,7 +224,7 @@ def _color_block(
     return {
         "column": color_col,
         "kind": "categorical",
-        "values": [None if pd.isna(v) else str(v) for v in series.tolist()],
+        "values": _nullable_str_list(series),
         "color_map": {str(k): v for k, v in color_map.items() if k is not None},
     }
 
@@ -218,11 +249,8 @@ def _size_block(
         raw_range = [0.0, 0.0]
     else:
         raw_range = [float(finite.min()), float(finite.max())]
-    coerced = pd.to_numeric(series, errors="coerce")
     return {
         "column": size_col,
-        "values": [
-            None if pd.isna(v) else float(v) for v in coerced.tolist()
-        ],
+        "values": _nullable_float_list(series),
         "raw_range": raw_range,
     }

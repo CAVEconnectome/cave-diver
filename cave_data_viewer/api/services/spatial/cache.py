@@ -85,70 +85,75 @@ def compute_spatial_features_cached(
         nq.datastack, nq.mat_version, nq.root_id, nq.soma_table,
         config_digest=digest,
     )
-    if cache is not None:
-        # Time the lookup itself so a cold-pod L2 promotion shows up under
-        # `spatial_features_l2_hit` (the unpickle cost on a heavy 5K-cell
-        # frame is non-trivial) rather than disappearing into the caller's
-        # surrounding wall-time.
-        t0 = _time.perf_counter()
-        hit_layer = cache.get_with_layer(key)
-        elapsed_ms = (_time.perf_counter() - t0) * 1000.0
-        if hit_layer is not None:
-            value, _freshness, layer = hit_layer
-            record_stage(f"spatial_features_{layer}_hit", elapsed_ms)
-            return value
+    def _compute() -> CachedSpatialFeatures:
+        lookup = decoration_lookup
+        if (
+            root_soma_position_nm is not None
+            and int(nq.root_id) not in lookup
+        ):
+            lookup = {
+                **lookup,
+                int(nq.root_id): {"pt_position": root_soma_position_nm},
+            }
 
-    if (
-        root_soma_position_nm is not None
-        and int(nq.root_id) not in decoration_lookup
-    ):
-        decoration_lookup = {
-            **decoration_lookup,
-            int(nq.root_id): {"pt_position": root_soma_position_nm},
-        }
+        partner_soma_positions: dict[int, list[float]] = {}
+        for rid, rec in lookup.items():
+            pos = provider.soma_position_from_row(rec)
+            if pos is not None:
+                partner_soma_positions[int(rid)] = pos
 
-    partner_soma_positions: dict[int, list[float]] = {}
-    for rid, rec in decoration_lookup.items():
-        pos = provider.soma_position_from_row(rec)
-        if pos is not None:
-            partner_soma_positions[int(rid)] = pos
+        # Always pull both directions. `_synapse_df` is cached so the side
+        # the caller doesn't want costs ~zero, and including it in the
+        # cached result lets a future request that *does* want it skip
+        # the compute.
+        syn_df_in = nq._synapse_df("post")
+        syn_df_out = nq._synapse_df("pre")
 
-    # Always pull both directions. `_synapse_df` is cached so the side the
-    # caller doesn't want costs ~zero, and including it in the cached
-    # result lets a future request that *does* want it skip the compute.
-    syn_df_in = nq._synapse_df("post")
-    syn_df_out = nq._synapse_df("pre")
-
-    with timer("attach_spatial_features"):
-        intrinsic = provider.intrinsic_features(
-            root_soma_position_nm=root_soma_position_nm,
-            partner_soma_positions=partner_soma_positions,
-        )
-        per_direction_in = provider.per_direction_features(
-            direction="in",
-            syn_df=syn_df_in,
-            partner_root_id_column="pre_pt_root_id",
-            syn_position_prefix=nq.synapse_position_prefix,
-        )
-        per_direction_out = provider.per_direction_features(
-            direction="out",
-            syn_df=syn_df_out,
-            partner_root_id_column="post_pt_root_id",
-            syn_position_prefix=nq.synapse_position_prefix,
-        )
-        with timer("synapse_depth_profile"):
-            panels = tuple(provider.summary_panels(
-                syn_df_in=syn_df_in,
-                syn_df_out=syn_df_out,
+        with timer("attach_spatial_features"):
+            intrinsic = provider.intrinsic_features(
+                root_soma_position_nm=root_soma_position_nm,
+                partner_soma_positions=partner_soma_positions,
+            )
+            per_direction_in = provider.per_direction_features(
+                direction="in",
+                syn_df=syn_df_in,
+                partner_root_id_column="pre_pt_root_id",
                 syn_position_prefix=nq.synapse_position_prefix,
-            ))
+            )
+            per_direction_out = provider.per_direction_features(
+                direction="out",
+                syn_df=syn_df_out,
+                partner_root_id_column="post_pt_root_id",
+                syn_position_prefix=nq.synapse_position_prefix,
+            )
+            with timer("synapse_depth_profile"):
+                panels = tuple(provider.summary_panels(
+                    syn_df_in=syn_df_in,
+                    syn_df_out=syn_df_out,
+                    syn_position_prefix=nq.synapse_position_prefix,
+                ))
 
-    result = CachedSpatialFeatures(
-        intrinsic=intrinsic,
-        per_direction_in=per_direction_in,
-        per_direction_out=per_direction_out,
-        summary_panels=panels,
-    )
-    if cache is not None:
-        cache.set(key, result)
-    return result
+        return CachedSpatialFeatures(
+            intrinsic=intrinsic,
+            per_direction_in=per_direction_in,
+            per_direction_out=per_direction_out,
+            summary_panels=panels,
+        )
+
+    if cache is None:
+        return _compute()
+
+    # Time the lookup itself so a cold-pod L2 promotion shows up under
+    # `spatial_features_l2_hit` (the deserialization cost on a heavy 5K-cell
+    # frame is non-trivial) rather than disappearing into the caller's
+    # surrounding wall-time. `get_or_fetch_with_layer` additionally makes
+    # the ~1.2s cold compute single-flighted: two panels of the same
+    # neuron rendering concurrently used to each run it.
+    t0 = _time.perf_counter()
+    value, layer = cache.get_or_fetch_with_layer(key, _compute)
+    elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+    if layer in ("l1", "l2"):
+        record_stage(f"spatial_features_{layer}_hit", elapsed_ms)
+    elif layer == "wait":
+        record_stage("spatial_features_single_flight_wait", elapsed_ms)
+    return value

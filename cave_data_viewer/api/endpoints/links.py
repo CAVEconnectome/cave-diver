@@ -1,8 +1,13 @@
 from flask import Blueprint, current_app, jsonify, request
 
-from ..auth import auth_required, current_token, is_dev_bypass
-from ..cave import request_client
+from ..auth import datastack_view_required
 from ..errors import ApiError
+from ._helpers import (
+    bind_request_context,
+    int_or_422,
+    raise_upstream_or_502,
+    request_client_or_401,
+)
 from ..services import state as ngl
 from ..services.datastack_config import (
     aligned_volume_config_for,
@@ -17,7 +22,7 @@ bp = Blueprint("links", __name__, url_prefix="/datastacks")
 
 
 @bp.route("/<ds>/links", methods=["POST"])
-@auth_required
+@datastack_view_required
 def make_link(ds: str):
     body = request.get_json(silent=True) or {}
     template_name = body.get("template")
@@ -29,6 +34,7 @@ def make_link(ds: str):
         raise ApiError(422, "missing_root_id", "query.root_id is required")
     selected_partner_ids = query.get("selected_partner_ids")
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version, root_id=str(root_id), template=template_name)
 
     try:
         check_live_allowed(ds, mat_version)
@@ -43,23 +49,16 @@ def make_link(ds: str):
                        hint=f"available: {sorted(templates.keys())}")
 
     # Same hardened auth dispatch as /connectivity. No silent cave-secret fallback.
-    try:
-        client = request_client(
-            datastack_name=ds,
-            server_address=current_app.config["GLOBAL_SERVER_ADDRESS"],
-            auth_token=current_token(),
-            dev_bypass=is_dev_bypass(),
-            materialize_version=mat_version,
-        )
-    except ValueError as exc:
-        raise ApiError(401, "no_auth_token", str(exc)) from exc
+    client = request_client_or_401(ds, mat_version)
 
     cfg = load_datastack_config(ds)
     av_cfg = aligned_volume_config_for(ds, client)
     syn_cfg = resolve_synapse_config(av_cfg, cfg)
     nq = NeuronQuery(
         client,
-        root_id=int(root_id),
+        # `query.root_id` is caller-supplied JSON; a non-numeric value is a
+        # 422, not the 500 a bare `int()` outside a try/except produced.
+        root_id=int_or_422(root_id, "root_id"),
         datastack=ds,
         mat_version=mat_version,
         synapse_columns=syn_cfg.merged_columns(),
@@ -73,9 +72,14 @@ def make_link(ds: str):
             selected_partner_ids=selected_partner_ids,
             spelunker_url=current_app.config["SPELUNKER_URL"],
         )
+    except ApiError:
+        # Request-shaped refusals raised inside the resolver (e.g. a
+        # non-integer `selected_partner_ids` entry → 422
+        # `invalid_partner_id`) must not be relabelled as an upstream
+        # failure by the broad handler below.
+        raise
     except Exception as exc:
-        raise ApiError(502, "link_render_failed",
-                       f"Failed to render link: {type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(exc, "link_render_failed", "Failed to render link")
     return jsonify(result)
 
 
@@ -88,7 +92,7 @@ _SEGMENTS_LINK_MAX_IDS = 10000
 
 
 @bp.route("/<ds>/links/segments", methods=["POST"])
-@auth_required
+@datastack_view_required
 def make_segments_link(ds: str):
     """Open Neuroglancer with a flat list of segments pinned.
 
@@ -167,21 +171,13 @@ def make_segments_link(ds: str):
         visible_ids &= seen
 
     mat_version = request.args.get("mat_version") or None
+    bind_request_context(ds, mat_version, n_segments=len(seen))
     try:
         check_live_allowed(ds, mat_version)
     except ValueError as exc:
         raise ApiError(422, "live_mode_disallowed", str(exc)) from exc
 
-    try:
-        client = request_client(
-            datastack_name=ds,
-            server_address=current_app.config["GLOBAL_SERVER_ADDRESS"],
-            auth_token=current_token(),
-            dev_bypass=is_dev_bypass(),
-            materialize_version=mat_version,
-        )
-    except ValueError as exc:
-        raise ApiError(401, "no_auth_token", str(exc)) from exc
+    client = request_client_or_401(ds, mat_version)
 
     try:
         viewer = ngl.new_viewer_state(client)
@@ -195,8 +191,7 @@ def make_segments_link(ds: str):
             client=client,
         )
     except Exception as exc:
-        raise ApiError(502, "link_render_failed",
-                       f"Failed to render link: {type(exc).__name__}: {exc}") from exc
+        raise_upstream_or_502(exc, "link_render_failed", "Failed to render link")
     return jsonify({"url": url, "shortened": shortened})
 
 

@@ -15,7 +15,26 @@ from ..cell_id import root_ids_to_cell_ids
 from ..datastack_config import check_live_allowed
 from ..neuron import suggest_current_roots
 from ...errors import ApiError
+from ..upstream import raise_upstream_or_502
 from .resolver import Resolution, resolve_cell_ids_to_root_ids
+
+
+# Ceiling on one resolve / find batch. Both paths do per-id work
+# (chunkedgraph alignment in `find_cells` issues real CAVE calls for
+# every unmatched root), so an unbounded list is a way to turn one
+# request into thousands of upstream calls. 10k matches the selection
+# bag cap in `services/recipes.py` — the SPA never holds more.
+_MAX_RESOLVE_IDS = 10_000
+
+
+def _check_id_count(kind: str, ids: list) -> None:
+    if len(ids) > _MAX_RESOLVE_IDS:
+        raise ApiError(
+            422,
+            "too_many_ids",
+            f"At most {_MAX_RESOLVE_IDS} {kind} per request; got {len(ids)}.",
+            hint="Split the request into batches.",
+        )
 
 
 class LazyClient:
@@ -68,6 +87,7 @@ def compute_resolve_roots(
         raise ApiError(
             422, "missing_cell_ids", "body must include a `cell_ids` list"
         )
+    _check_id_count("cell_ids", raw_ids)
     try:
         cell_ids = [int(c) for c in raw_ids]
     except (TypeError, ValueError) as exc:
@@ -103,9 +123,7 @@ def compute_resolve_roots(
     except ValueError as exc:
         raise ApiError(422, "lookup_unavailable", str(exc)) from exc
     except Exception as exc:
-        raise ApiError(
-            502, "cave_upstream", f"{type(exc).__name__}: {exc}"
-        ) from exc
+        raise_upstream_or_502(exc, "cave_upstream", "cell_id resolution failed")
 
     return {
         "mat_version": str(mat_version) if mat_version is not None else None,
@@ -144,6 +162,7 @@ def compute_find_cells(
             "missing_root_ids",
             "body must include a non-empty `root_ids` list",
         )
+    _check_id_count("root_ids", raw_ids)
     try:
         original_root_ids = [int(r) for r in raw_ids]
     except (TypeError, ValueError) as exc:
@@ -190,11 +209,7 @@ def compute_find_cells(
     except ValueError as exc:
         raise ApiError(422, "lookup_unavailable", str(exc)) from exc
     except Exception as exc:
-        raise ApiError(
-            502,
-            "cave_upstream",
-            f"universe lookup failed: {type(exc).__name__}: {exc}",
-        ) from exc
+        raise_upstream_or_502(exc, "cave_upstream", "universe lookup failed")
 
     missing_inputs = [
         r for r in original_root_ids if direct_lookup.get(r) is None
@@ -207,11 +222,9 @@ def compute_find_cells(
                 client, missing_inputs, mat_version=mat_version
             )
         except Exception as exc:
-            raise ApiError(
-                502,
-                "cave_upstream",
-                f"chunkedgraph alignment failed: {type(exc).__name__}: {exc}",
-            ) from exc
+            raise_upstream_or_502(
+                exc, "cave_upstream", "chunkedgraph alignment failed"
+            )
 
         aligned_to_lookup: list[int] = []
         seen: set[int] = set()
@@ -236,11 +249,9 @@ def compute_find_cells(
             except ValueError as exc:
                 raise ApiError(422, "lookup_unavailable", str(exc)) from exc
             except Exception as exc:
-                raise ApiError(
-                    502,
-                    "cave_upstream",
-                    f"nucleus lookup failed: {type(exc).__name__}: {exc}",
-                ) from exc
+                raise_upstream_or_502(
+                    exc, "cave_upstream", "nucleus lookup failed"
+                )
 
     results: list[dict[str, Any]] = []
     for orig in original_root_ids:

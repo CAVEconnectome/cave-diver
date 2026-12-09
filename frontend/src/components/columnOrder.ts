@@ -197,3 +197,83 @@ export function orderColumns(
 ): string[] {
   return orderColumnsGrouped(columnNames, rows).flatMap((g) => g.columns);
 }
+
+/**
+ * One rendered header group: either a client-side bucket of the base
+ * table's own columns, or one attached decoration table.
+ *
+ * `key` is the collapse identity and the `?coll=` token, unique across the
+ * header. Bucket groups use the bucket name; table groups use the table
+ * name. Those namespaces can't collide — a `Bucket` is one of eight fixed
+ * lowercase words and a CAVE table name that matched one would be
+ * pathological.
+ */
+export interface HeaderGroup {
+  key: string;
+  label: string;
+  kind: "bucket" | "table";
+  /** Set iff `kind === "bucket"`. Lets callers keep bucket-specific
+   *  styling without re-deriving it from `key`. */
+  bucket?: Bucket;
+  columns: string[];
+}
+
+/**
+ * Build the full header: the base table's columns bucketed as before, then
+ * one group per attached table in the caller's requested order.
+ *
+ * Attached columns are deliberately NOT re-bucketed by data kind. Doing so
+ * would scatter one table's columns across `metrics` / `labels` / `flags`,
+ * when the user's mental model is "the proofreading table's columns" — and
+ * the server already tells us the grouping. This also keeps `Bucket` a
+ * closed union, which `BUCKET_LABELS`, `DEFAULT_COLLAPSED_BUCKETS` and the
+ * accumulator in `orderColumnsGrouped` all rely on for exhaustiveness.
+ *
+ * `attachedGroups` entries whose columns are absent from `rows`' schema are
+ * filtered out, and any that collide with a base column name are dropped
+ * with a warning — the server namespaces them, so a collision means
+ * something upstream changed.
+ */
+export function buildHeaderGroups(
+  baseColumns: string[],
+  rows: Record<string, unknown>[],
+  attachedGroups: readonly { name: string; kind: string; columns: string[] }[] = [],
+): HeaderGroup[] {
+  const attachedColumnSet = new Set<string>();
+  for (const group of attachedGroups) {
+    for (const col of group.columns) attachedColumnSet.add(col);
+  }
+  // Bucket only the base table's own columns; a merged column arriving in
+  // `baseColumns` (it does — the response's `columns` is the whole frame)
+  // must not also be bucketed.
+  const ownColumns = baseColumns.filter((c) => !attachedColumnSet.has(c));
+  const baseNames = new Set(ownColumns);
+
+  const out: HeaderGroup[] = orderColumnsGrouped(ownColumns, rows).map((g) => ({
+    key: g.bucket,
+    label: g.label,
+    kind: "bucket" as const,
+    bucket: g.bucket,
+    columns: g.columns,
+  }));
+
+  const present = new Set(baseColumns);
+  for (const group of attachedGroups) {
+    if (group.kind !== "table") continue;
+    const columns = group.columns.filter((c) => {
+      if (!present.has(c)) return false;
+      if (baseNames.has(c)) {
+        console.warn(
+          `[columnOrder] attached column ${c} collides with a base column; ` +
+            "dropping the attached copy",
+        );
+        return false;
+      }
+      return true;
+    });
+    // Kept even when empty: an attached table whose snapshot failed to load
+    // still shows its (degraded) header rather than silently vanishing.
+    out.push({ key: group.name, label: group.name, kind: "table", columns });
+  }
+  return out;
+}

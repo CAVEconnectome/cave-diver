@@ -46,6 +46,11 @@ export function IdentityStrip({
   const makeLink = useMakeLinkMutation();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  // Set when the last link we minted shipped a down-sampled synapse
+  // layer. Kept in component state rather than read off the mutation so
+  // the note survives the user opening a second link, and so it clears
+  // when they navigate to another cell (see the reset effect below).
+  const [linkSample, setLinkSample] = useState<number | null>(null);
 
   // Details disclosure — persistent per user so the preferred density
   // (default-tight vs. always-expanded) survives reload and cross-nav.
@@ -87,13 +92,29 @@ export function IdentityStrip({
     async (template: NglKind) => {
       if (!rootId) return;
       setMenuOpen(false);
-      const result = await makeLink.mutateAsync({
-        ds, rootId, matVersion, template,
-      });
-      window.open(result.url, "_blank");
+      // `mutateAsync` rejects on failure; the failure is already surfaced
+      // inline via `makeLink.isError` below, so catching here just avoids
+      // an unhandled promise rejection. Same pattern as
+      // `hooks/useNglLink.ts`.
+      try {
+        const result = await makeLink.mutateAsync({
+          ds, rootId, matVersion, template,
+        });
+        setLinkSample(
+          result.annotations_truncated ? result.annotations_total ?? 0 : null,
+        );
+        window.open(result.url, "_blank");
+      } catch {
+        // surfaced by `makeLink.isError`
+      }
     },
     [ds, rootId, matVersion, makeLink],
   );
+
+  // Drop the sampling note when the strip switches cells — it describes
+  // a link for the previous root and would otherwise read as a claim
+  // about the new one.
+  useEffect(() => { setLinkSample(null); }, [rootId, matVersion]);
 
   // Close the NGL kind menu on outside click / Escape. Cheap to wire
   // up — only attached while the menu is open.
@@ -207,6 +228,19 @@ export function IdentityStrip({
           )}
           {makeLink.isError && (
             <span className="identity-ngl-error">{makeLink.error.message}</span>
+          )}
+          {linkSample !== null && !makeLink.isError && (
+            <span
+              className="identity-ngl-note"
+              role="status"
+              title={
+                linkSample > 0
+                  ? `The full layer would have ${linkSample.toLocaleString()} annotations — too large for a Neuroglancer state, so the link carries a random sample. Densities read off it are not exact.`
+                  : "Too many annotations for one Neuroglancer state; the link carries a random sample."
+              }
+            >
+              Link contains a 25 000-synapse sample
+            </span>
           )}
         </div>
       </div>

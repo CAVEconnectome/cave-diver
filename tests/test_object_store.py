@@ -1,59 +1,99 @@
-"""Tests for `GcsObjectStore` — mock the GCS Client so the tests stay
-hermetic. The store's contract: never raise, swallow errors with
-WARNING logs (except routine 404 / NotFound which stays quiet).
-"""
+"""Tests for the fail-open cache and strict document storage policies."""
 
 from __future__ import annotations
 
 import logging
-import pickle
 import time
 from unittest.mock import MagicMock
 
 import pytest
 
-from cave_data_viewer.api.services.object_store import GcsObjectStore
+from cave_data_viewer.api.services.blob_store import BlobStoreError, GcsBlobStore
+from cave_data_viewer.api.services.l2_codec import get_codec
+from cave_data_viewer.api.services.object_store import (
+    CacheObjectStore,
+    DocumentFormatError,
+    DocumentObjectStore,
+)
 
 
-def _build_store_with_mock_client() -> tuple[GcsObjectStore, MagicMock]:
-    """Helper: returns `(store, mock_blob)` where the store's lazy
-    client is pre-injected as a mock so we can stub blob behavior.
-    """
-    store = GcsObjectStore("test-bucket", prefix="cache/")
+def _mock_transport(
+    prefix: str = "cache/",
+) -> tuple[GcsBlobStore, MagicMock, MagicMock]:
     mock_client = MagicMock()
     mock_bucket = MagicMock()
     mock_blob = MagicMock()
     mock_client.bucket.return_value = mock_bucket
     mock_bucket.blob.return_value = mock_blob
-    store._client = mock_client
+    return (
+        GcsBlobStore("test-bucket", prefix, client=mock_client),
+        mock_bucket,
+        mock_blob,
+    )
+
+
+def _build_store_with_mock_client(
+    kind: str = "table",
+) -> tuple[CacheObjectStore, MagicMock]:
+    """Helper: returns `(store, mock_blob)` where the store's lazy
+    client is pre-injected as a mock so we can stub blob behavior.
+    """
+    blobs, _mock_bucket, mock_blob = _mock_transport()
+    store = CacheObjectStore("test-bucket", prefix="cache/", kind=kind, blobs=blobs)
     return store, mock_blob
 
 
 def test_object_name_tuple_key_url_encodes_each_part():
-    store = GcsObjectStore("b", prefix="cache/")
+    store = CacheObjectStore("b", prefix="cache/", kind="table")
     name = store._object_name(("ds", 1718, "aibs/cell_info"))
     # Slash inside a tuple element is percent-encoded so it doesn't
     # accidentally introduce a path separator.
-    assert name == "cache/ds/1718/aibs%2Fcell_info.pkl"
+    assert name == "cache/ds/1718/aibs%2Fcell_info.parquet"
 
 
 def test_object_name_string_key_single_segment():
-    store = GcsObjectStore("b", prefix="cache/synapse/")
+    store = CacheObjectStore("b", prefix="cache/synapse/", kind="synapse")
     name = store._object_name("abc123def456")
-    assert name == "cache/synapse/abc123def456.pkl"
+    assert name == "cache/synapse/abc123def456.parquet"
+
+
+def test_object_extension_follows_the_kinds_codec():
+    """The extension is the codec's, not a constant: a JSON kind writes
+    `.json` and a zip-packaged dataclass writes `.zip`, so an operator
+    poking at the bucket can open any object with the obvious tool."""
+    for kind, expected in (
+        ("table", ".parquet"),
+        ("synapse", ".parquet"),
+        ("unique_values", ".json"),
+        ("column_histograms", ".json"),
+        ("cell_id_universe", ".zip"),
+        ("spatial_features", ".zip"),
+    ):
+        store = CacheObjectStore("b", prefix="cache/", kind=kind)
+        assert store._object_name("k") == f"cache/k{expected}"
+
+
+def test_unknown_kind_fails_at_construction():
+    """Fail at build time rather than turning every write into a
+    swallowed encode error — a store with no codec would silently
+    disable L2 for that kind."""
+    from cave_data_viewer.api.services.l2_codec import CodecError
+
+    with pytest.raises(CodecError, match="no L2 codec"):
+        CacheObjectStore("b", prefix="cache/", kind="not_a_kind")
 
 
 def test_round_trip_get_returns_value_and_timestamp():
     store, mock_blob = _build_store_with_mock_client()
     # download_as_bytes returns whatever the matching set would have written
     fetched_at = time.time()
-    mock_blob.download_as_bytes.return_value = pickle.dumps(
-        ({"row1": 1}, fetched_at), protocol=5
+    mock_blob.download_as_bytes.return_value = get_codec("table").encode(
+        {1: [{"cell_type": "L4"}]}, fetched_at
     )
     result = store.get(("ds", 1, "tbl"))
     assert result is not None
     value, ts = result
-    assert value == {"row1": 1}
+    assert value == {1: [{"cell_type": "L4"}]}
     assert abs(ts - fetched_at) < 1e-6
 
 
@@ -83,18 +123,38 @@ def test_get_on_unexpected_error_returns_none_and_warns(caplog):
     assert any("gcs_get_failed" in r.message for r in caplog.records)
 
 
-def test_set_writes_pickle_bytes_via_upload():
+def test_set_writes_codec_encoded_bytes_via_upload():
     store, mock_blob = _build_store_with_mock_client()
-    store.set(("ds", 1, "tbl"), {"row1": 1}, fetched_at=12345.0)
+    store.set(("ds", 1, "tbl"), {1: [{"cell_type": "L4"}]}, fetched_at=12345.0)
     assert mock_blob.upload_from_string.called
     call_args = mock_blob.upload_from_string.call_args
     payload = call_args[0][0]  # first positional
-    value, ts = pickle.loads(payload)
-    assert value == {"row1": 1}
+    assert payload[:4] == b"PAR1"  # real parquet, not a pickle
+    value, ts = get_codec("table").decode(payload)
+    assert value == {1: [{"cell_type": "L4"}]}
     assert ts == 12345.0
-    # Content-type set so a future GCS-side viewer doesn't render the
-    # bytes as text.
-    assert call_args.kwargs.get("content_type") == "application/octet-stream"
+    # Content-type comes from the codec, so the object is self-describing
+    # in the bucket listing.
+    assert call_args.kwargs.get("content_type") == "application/vnd.apache.parquet"
+
+
+def test_set_swallows_encode_errors(caplog):
+    """A value the codec can't represent must not propagate — the L1
+    path already succeeded for the user, and nothing was written."""
+    store, mock_blob = _build_store_with_mock_client(kind="synapse")
+    with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
+        store.set("k", {"not": "a frame"}, fetched_at=1.0)  # must not raise
+    assert not mock_blob.upload_from_string.called
+    assert any("gcs_set_encode_failed" in r.message for r in caplog.records)
+
+
+def test_get_swallows_decode_errors(caplog):
+    """Garbage (or a prior-format object) in the bucket is a miss."""
+    store, mock_blob = _build_store_with_mock_client()
+    mock_blob.download_as_bytes.return_value = b"not a parquet file"
+    with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
+        assert store.get("k") is None
+    assert any("gcs_get_decode_failed" in r.message for r in caplog.records)
 
 
 def test_set_swallows_errors(caplog):
@@ -105,8 +165,83 @@ def test_set_swallows_errors(caplog):
     store, mock_blob = _build_store_with_mock_client()
     mock_blob.upload_from_string.side_effect = RuntimeError("503")
     with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
-        store.set("k", "v", fetched_at=time.time())  # must not raise
+        store.set("k", {1: [{"c": "v"}]}, fetched_at=time.time())  # must not raise
     assert any("gcs_set_failed" in r.message for r in caplog.records)
+
+
+def test_document_missing_read_returns_none():
+    blobs, _mock_bucket, mock_blob = _mock_transport(prefix="userdata/")
+
+    class NotFound(Exception):
+        pass
+
+    mock_blob.download_as_bytes.side_effect = NotFound("404 Not Found")
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+    assert store.get_yaml("1/ds/missing.yaml") is None
+
+
+def test_document_read_transport_failure_raises():
+    blobs, _mock_bucket, mock_blob = _mock_transport(prefix="userdata/")
+    mock_blob.download_as_bytes.side_effect = TimeoutError("connection timeout")
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+
+    with pytest.raises(BlobStoreError, match="Unable to read"):
+        store.get_yaml("1/ds/recipe.yaml")
+
+
+def test_document_malformed_content_raises_decode_error():
+    blobs, _mock_bucket, mock_blob = _mock_transport(prefix="userdata/")
+    mock_blob.download_as_bytes.return_value = b"[unterminated"
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+
+    with pytest.raises(DocumentFormatError, match="Unable to decode YAML"):
+        store.get_yaml("1/ds/recipe.yaml")
+
+
+def test_document_write_failure_raises():
+    blobs, _mock_bucket, mock_blob = _mock_transport(prefix="userdata/")
+    mock_blob.upload_from_string.side_effect = RuntimeError("503 unavailable")
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+
+    with pytest.raises(BlobStoreError, match="Unable to write"):
+        store.set_yaml("1/ds/recipe.yaml", {"id": "personal-one"})
+
+
+def test_document_list_failure_raises_instead_of_returning_empty():
+    blobs, mock_bucket, _mock_blob = _mock_transport(prefix="userdata/")
+    mock_bucket.list_blobs.side_effect = RuntimeError("503 unavailable")
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+
+    with pytest.raises(BlobStoreError, match="Unable to list"):
+        store.list_yaml("1/ds/")
+
+
+def test_document_list_skips_malformed_items_but_keeps_valid_items():
+    blobs, mock_bucket, mock_blob = _mock_transport(prefix="userdata/")
+    first = MagicMock(name="valid")
+    first.name = "userdata/1/ds/valid.yaml"
+    second = MagicMock(name="invalid")
+    second.name = "userdata/1/ds/invalid.yaml"
+    mock_bucket.list_blobs.return_value = [first, second]
+    mock_blob.download_as_bytes.side_effect = [b"id: personal-one\n", b"["]
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+
+    assert store.list_yaml("1/ds/") == [{"id": "personal-one"}]
+
+
+def test_document_delete_is_idempotent_only_for_missing_objects():
+    blobs, _mock_bucket, mock_blob = _mock_transport(prefix="userdata/")
+
+    class NotFound(Exception):
+        pass
+
+    store = DocumentObjectStore("test-bucket", "userdata/", blobs=blobs)
+    mock_blob.delete.side_effect = NotFound("404 Not Found")
+    store.delete("1/ds/missing.yaml")
+
+    mock_blob.delete.side_effect = RuntimeError("permission denied")
+    with pytest.raises(BlobStoreError, match="Unable to delete"):
+        store.delete("1/ds/recipe.yaml")
 
 
 def test_build_l2_stores_returns_empty_when_unconfigured():
@@ -114,6 +249,7 @@ def test_build_l2_stores_returns_empty_when_unconfigured():
 
     class App:
         config = {}
+
     assert build_l2_stores(App()) == {}
 
 
@@ -128,14 +264,19 @@ def test_build_l2_stores_populates_all_kinds_per_retention_class():
 
     class App:
         config = {"GCS_CACHE_BUCKET": "my-bucket", "GCS_CACHE_PREFIX": "cdv/"}
+
     stores = build_l2_stores(App())
     assert set(stores.keys()) == {"default", "longlived"}
     # Inner-key set tracks `_KINDS` in object_store.py — import it to avoid
     # restating the list and going stale every time a new cache kind lands.
     from cave_data_viewer.api.services.object_store import _KINDS
+
     expected_kinds = set(_KINDS)
     for retention in ("default", "longlived"):
         assert set(stores[retention].keys()) == expected_kinds
+        assert all(
+            isinstance(store, CacheObjectStore) for store in stores[retention].values()
+        )
     assert (
         stores["default"]["table"]._prefix
         == f"cdv/default/table/{_CACHE_VERSIONS['table']}/"
@@ -157,6 +298,7 @@ def test_build_l2_stores_normalizes_missing_trailing_slash():
 
     class App:
         config = {"GCS_CACHE_BUCKET": "b", "GCS_CACHE_PREFIX": "foo"}
+
     stores = build_l2_stores(App())
     version = _CACHE_VERSIONS["table"]
     assert stores["default"]["table"]._prefix == f"foo/default/table/{version}/"
@@ -175,6 +317,7 @@ def test_build_l2_stores_includes_version_segment_per_kind():
 
     class App:
         config = {"GCS_CACHE_BUCKET": "b", "GCS_CACHE_PREFIX": "cache/"}
+
     stores = build_l2_stores(App())
     for retention, by_kind in stores.items():
         for kind, store in by_kind.items():
@@ -198,7 +341,9 @@ def test_build_l2_stores_raises_when_kinds_and_versions_diverge(monkeypatch):
 
     # Add a phantom kind without a version entry.
     monkeypatch.setattr(
-        object_store, "_KINDS", (*object_store._KINDS, "phantom_kind"),
+        object_store,
+        "_KINDS",
+        (*object_store._KINDS, "phantom_kind"),
     )
     with pytest.raises(RuntimeError, match="phantom_kind"):
         object_store.build_l2_stores(App())
@@ -215,6 +360,7 @@ def test_build_l2_stores_threads_project_into_each_store():
             "GCS_CACHE_PREFIX": "cache/",
             "GCS_CACHE_PROJECT": "my-project",
         }
+
     stores = build_l2_stores(App())
     for retention_kinds in stores.values():
         for store in retention_kinds.values():
@@ -228,6 +374,7 @@ def test_build_l2_stores_project_optional():
 
     class App:
         config = {"GCS_CACHE_BUCKET": "b"}
+
     stores = build_l2_stores(App())
     for retention_kinds in stores.values():
         for store in retention_kinds.values():
@@ -242,8 +389,10 @@ def test_build_info_store_returns_separate_prefix_outside_retention():
 
     class App:
         config = {"GCS_CACHE_BUCKET": "b", "GCS_CACHE_PREFIX": "cache/"}
+
     info = build_info_store(App())
     assert info is not None
+    assert isinstance(info, DocumentObjectStore)
     assert info._prefix == "cache/info/"
 
 
@@ -252,4 +401,16 @@ def test_build_info_store_returns_none_when_unconfigured():
 
     class App:
         config = {}
+
     assert build_info_store(App()) is None
+
+
+def test_build_userdata_store_is_a_strict_document_store():
+    from cave_data_viewer.api.services.object_store import build_userdata_store
+
+    class App:
+        config = {"GCS_CACHE_BUCKET": "b", "GCS_CACHE_PREFIX": "cache/"}
+
+    userdata = build_userdata_store(App())
+    assert isinstance(userdata, DocumentObjectStore)
+    assert userdata._prefix == "cache/userdata/"

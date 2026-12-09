@@ -20,6 +20,7 @@ import pytest
 
 from cave_data_viewer.api.services import cell_id as cell_id_mod
 from cave_data_viewer.api.services.cell_id import (
+    CellUniverse,
     cell_ids_to_root_ids,
     root_ids_to_cell_ids,
 )
@@ -65,6 +66,7 @@ class _FakeResource:
     def __getitem__(self, name: str) -> Callable[..., _FakeQueryFactory]:
         def factory(**filters: Any) -> _FakeQueryFactory:
             return _FakeQueryFactory(self._build(name, filters))
+
         return factory
 
 
@@ -112,13 +114,17 @@ def test_forward_universe_default_column_id():
     """Backwards-compat smoke: a YAML using the standard column `id`
     resolves cell_ids → root_ids exactly as before.
     """
-    cfg = DatastackConfig.model_validate({
-        "cell_id_lookup": {"kind": "view", "name": "nuc_view"},
-    })
-    universe_df = pd.DataFrame({
-        "id": [10, 20, 30],
-        "pt_root_id": [100, 200, 300],
-    })
+    cfg = DatastackConfig.model_validate(
+        {
+            "cell_id_lookup": {"kind": "view", "name": "nuc_view"},
+        }
+    )
+    universe_df = pd.DataFrame(
+        {
+            "id": [10, 20, 30],
+            "pt_root_id": [100, 200, 300],
+        }
+    )
 
     seen_calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -130,7 +136,10 @@ def test_forward_universe_default_column_id():
 
     client = _FakeClient(views_builder=views_builder)
     out = cell_ids_to_root_ids(
-        client=client, cfg=cfg, mat_version=42, datastack="ds_test",
+        client=client,
+        cfg=cfg,
+        mat_version=42,
+        datastack="ds_test",
         cell_ids=[10, 20, 99],
     )
     assert out == {10: 100, 20: 200, 99: None}
@@ -145,28 +154,35 @@ def test_forward_universe_non_default_column():
     """A YAML configuring `cell_id_column: nucleus_id` reads the parquet
     keys from the `nucleus_id` column of the lookup view instead of `id`.
     """
-    cfg = DatastackConfig.model_validate({
-        "cell_id_lookup": {
-            "kind": "view",
-            "name": "nuc_view",
-            "cell_id_column": "nucleus_id",
-        },
-    })
-    universe_df = pd.DataFrame({
-        "nucleus_id": [10, 20, 30],
-        "pt_root_id": [100, 200, 300],
-        # Deliberately include a column literally named "id" with
-        # bogus values; this catches a regression where the resolver
-        # falls back to the hardcoded literal.
-        "id": [-1, -1, -1],
-    })
+    cfg = DatastackConfig.model_validate(
+        {
+            "cell_id_lookup": {
+                "kind": "view",
+                "name": "nuc_view",
+                "cell_id_column": "nucleus_id",
+            },
+        }
+    )
+    universe_df = pd.DataFrame(
+        {
+            "nucleus_id": [10, 20, 30],
+            "pt_root_id": [100, 200, 300],
+            # Deliberately include a column literally named "id" with
+            # bogus values; this catches a regression where the resolver
+            # falls back to the hardcoded literal.
+            "id": [-1, -1, -1],
+        }
+    )
 
     def views_builder(name: str, filters: dict[str, Any]) -> pd.DataFrame:
         return universe_df if name == "nuc_view" else pd.DataFrame()
 
     client = _FakeClient(views_builder=views_builder)
     out = cell_ids_to_root_ids(
-        client=client, cfg=cfg, mat_version=42, datastack="ds_test",
+        client=client,
+        cfg=cfg,
+        mat_version=42,
+        datastack="ds_test",
         cell_ids=[10, 30],
     )
     assert out == {10: 100, 30: 300}
@@ -178,14 +194,20 @@ def test_universe_cache_key_includes_column():
     cache entries — no cross-contamination if an operator changes the
     column on a live deployment.
     """
-    cfg_default = DatastackConfig.model_validate({
-        "cell_id_lookup": {"kind": "view", "name": "nuc_view"},
-    })
-    cfg_custom = DatastackConfig.model_validate({
-        "cell_id_lookup": {
-            "kind": "view", "name": "nuc_view", "cell_id_column": "nucleus_id",
-        },
-    })
+    cfg_default = DatastackConfig.model_validate(
+        {
+            "cell_id_lookup": {"kind": "view", "name": "nuc_view"},
+        }
+    )
+    cfg_custom = DatastackConfig.model_validate(
+        {
+            "cell_id_lookup": {
+                "kind": "view",
+                "name": "nuc_view",
+                "cell_id_column": "nucleus_id",
+            },
+        }
+    )
 
     # Each schema returns a frame keyed by its own column. The values
     # are deliberately different so cross-contamination would surface
@@ -201,11 +223,17 @@ def test_universe_cache_key_includes_column():
 
     client = _FakeClient(views_builder=views_builder)
     out1 = cell_ids_to_root_ids(
-        client=client, cfg=cfg_default, mat_version=7, datastack="ds_test",
+        client=client,
+        cfg=cfg_default,
+        mat_version=7,
+        datastack="ds_test",
         cell_ids=[1, 2],
     )
     out2 = cell_ids_to_root_ids(
-        client=client, cfg=cfg_custom, mat_version=7, datastack="ds_test",
+        client=client,
+        cfg=cfg_custom,
+        mat_version=7,
+        datastack="ds_test",
         cell_ids=[1, 2],
     )
     assert out1 == {1: 11, 2: 22}
@@ -219,9 +247,11 @@ def test_universe_cache_hits_on_repeat_with_same_column():
     same (datastack, mat_version, view, column) hits the cache and
     does NOT issue a second CAVE query.
     """
-    cfg = DatastackConfig.model_validate({
-        "cell_id_lookup": {"kind": "view", "name": "nuc_view"},
-    })
+    cfg = DatastackConfig.model_validate(
+        {
+            "cell_id_lookup": {"kind": "view", "name": "nuc_view"},
+        }
+    )
     df = pd.DataFrame({"id": [1, 2], "pt_root_id": [10, 20]})
 
     state = {"call_count": 0}
@@ -232,10 +262,18 @@ def test_universe_cache_hits_on_repeat_with_same_column():
 
     client = _FakeClient(views_builder=views_builder)
     cell_ids_to_root_ids(
-        client=client, cfg=cfg, mat_version=7, datastack="ds_test", cell_ids=[1],
+        client=client,
+        cfg=cfg,
+        mat_version=7,
+        datastack="ds_test",
+        cell_ids=[1],
     )
     cell_ids_to_root_ids(
-        client=client, cfg=cfg, mat_version=7, datastack="ds_test", cell_ids=[2],
+        client=client,
+        cfg=cfg,
+        mat_version=7,
+        datastack="ds_test",
+        cell_ids=[2],
     )
     assert state["call_count"] == 1
 
@@ -243,13 +281,86 @@ def test_universe_cache_hits_on_repeat_with_same_column():
 # ---------- reverse direction: default columns ------------------------------
 
 
+def test_reverse_uses_app_universe_cache_without_main_table():
+    from cave_data_viewer.api import create_app
+    from cave_data_viewer.api.services.cache_accessors import (
+        cell_id_universe_cache_key,
+    )
+    from cave_data_viewer.api.services.swr import ImmutableCache
+
+    cfg = DatastackConfig.model_validate(
+        {"cell_id_lookup": {"kind": "view", "name": "nuc_view"}}
+    )
+    app = create_app()
+    cache = ImmutableCache(maxsize=4)
+    app.extensions["dcv_cell_id_universe_cache"] = cache
+
+    with app.app_context():
+        key = cell_id_universe_cache_key("ds_test", 42, "nuc_view", "view", "id")
+        cache.set(
+            key,
+            CellUniverse(
+                cell_to_root={10: 100},
+                root_to_cell={100: 10, 999: None},
+            ),
+        )
+        out = root_ids_to_cell_ids(
+            client=_FakeClient(),
+            cfg=cfg,
+            mat_version=42,
+            datastack="ds_test",
+            root_ids=[100, 999],
+        )
+
+    assert out == {100: 10, 999: None}
+
+
+def test_reverse_uses_exact_fallback_universe_key_without_app_context():
+    cfg = DatastackConfig.model_validate(
+        {"cell_id_lookup": {"kind": "view", "name": "nuc_view"}}
+    )
+    cell_id_mod._universe_mat[("ds_test", 42, "nuc_view", "view", "id", "v3")] = (
+        CellUniverse(cell_to_root={10: 100}, root_to_cell={100: 10})
+    )
+
+    out = root_ids_to_cell_ids(
+        client=_FakeClient(),
+        cfg=cfg,
+        mat_version=42,
+        datastack="ds_test",
+        root_ids=[100],
+    )
+
+    assert out == {100: 10}
+
+
+def test_reverse_cached_universe_still_requires_main_table_for_misses():
+    cfg = DatastackConfig.model_validate(
+        {"cell_id_lookup": {"kind": "view", "name": "nuc_view"}}
+    )
+    cell_id_mod._universe_mat[("ds_test", 42, "nuc_view", "view", "id", "v3")] = (
+        CellUniverse(cell_to_root={10: 100}, root_to_cell={100: 10})
+    )
+
+    with pytest.raises(ValueError, match="root_id_lookup_main_table"):
+        root_ids_to_cell_ids(
+            client=_FakeClient(),
+            cfg=cfg,
+            mat_version=42,
+            datastack="ds_test",
+            root_ids=[100, 200],
+        )
+
+
 def test_reverse_main_default_columns():
     """Default schema: `root_id_lookup_main_table: nucleus_detection_v0`
     (bare string) filters on `pt_root_id`, reads `id`.
     """
-    cfg = DatastackConfig.model_validate({
-        "root_id_lookup_main_table": "nucleus_detection_v0",
-    })
+    cfg = DatastackConfig.model_validate(
+        {
+            "root_id_lookup_main_table": "nucleus_detection_v0",
+        }
+    )
     main_df = pd.DataFrame({"pt_root_id": [100, 200], "id": [10, 20]})
 
     captured_filters: list[tuple[str, dict[str, Any]]] = []
@@ -260,7 +371,10 @@ def test_reverse_main_default_columns():
 
     client = _FakeClient(tables_builder=tables_builder)
     out = root_ids_to_cell_ids(
-        client=client, cfg=cfg, mat_version=42, datastack="ds_test",
+        client=client,
+        cfg=cfg,
+        mat_version=42,
+        datastack="ds_test",
         root_ids=[100, 200],
     )
     assert out == {100: 10, 200: 20}
@@ -278,20 +392,24 @@ def test_reverse_main_custom_columns():
     with custom column names drives the query through those columns —
     filter on `root_id_native`, read `nucleus_id`.
     """
-    cfg = DatastackConfig.model_validate({
-        "root_id_lookup_main_table": {
-            "name": "custom_main",
-            "cell_id_column": "nucleus_id",
-            "pt_root_column": "root_id_native",
-        },
-    })
-    main_df = pd.DataFrame({
-        "root_id_native": [100, 200],
-        "nucleus_id": [10, 20],
-        # Decoy hardcoded-name columns to catch any regression:
-        "pt_root_id": [-1, -1],
-        "id": [-1, -1],
-    })
+    cfg = DatastackConfig.model_validate(
+        {
+            "root_id_lookup_main_table": {
+                "name": "custom_main",
+                "cell_id_column": "nucleus_id",
+                "pt_root_column": "root_id_native",
+            },
+        }
+    )
+    main_df = pd.DataFrame(
+        {
+            "root_id_native": [100, 200],
+            "nucleus_id": [10, 20],
+            # Decoy hardcoded-name columns to catch any regression:
+            "pt_root_id": [-1, -1],
+            "id": [-1, -1],
+        }
+    )
 
     captured_filters: list[tuple[str, dict[str, Any]]] = []
 
@@ -301,7 +419,10 @@ def test_reverse_main_custom_columns():
 
     client = _FakeClient(tables_builder=tables_builder)
     out = root_ids_to_cell_ids(
-        client=client, cfg=cfg, mat_version=42, datastack="ds_test",
+        client=client,
+        cfg=cfg,
+        mat_version=42,
+        datastack="ds_test",
         root_ids=[100, 200],
     )
     assert out == {100: 10, 200: 20}
@@ -314,25 +435,33 @@ def test_reverse_alt_tables_custom_columns():
     """Alt-tables with mixed schemas — one default, one custom — both
     resolve correctly via the internal rename to `pt_root_id`/`id`.
     """
-    cfg = DatastackConfig.model_validate({
-        "root_id_lookup_main_table": "main_t",
-        "root_id_lookup_alt_tables": [
-            "legacy_alt",  # bare string → default schema
-            {
-                "name": "new_alt",
-                "cell_id_column": "alt_cell_id",
-                "pt_root_column": "alt_root",
-            },
-        ],
-    })
+    cfg = DatastackConfig.model_validate(
+        {
+            "root_id_lookup_main_table": "main_t",
+            "root_id_lookup_alt_tables": [
+                "legacy_alt",  # bare string → default schema
+                {
+                    "name": "new_alt",
+                    "cell_id_column": "alt_cell_id",
+                    "pt_root_column": "alt_root",
+                },
+            ],
+        }
+    )
     # Main table maps nothing → both root_ids fall through to alts.
     main_df = pd.DataFrame({"pt_root_id": [], "id": []})
-    legacy_df = pd.DataFrame({  # default schema
-        "pt_ref_root_id": [100], "target_id": [10],
-    })
-    new_df = pd.DataFrame({  # custom schema
-        "alt_root": [200], "alt_cell_id": [20],
-    })
+    legacy_df = pd.DataFrame(
+        {  # default schema
+            "pt_ref_root_id": [100],
+            "target_id": [10],
+        }
+    )
+    new_df = pd.DataFrame(
+        {  # custom schema
+            "alt_root": [200],
+            "alt_cell_id": [20],
+        }
+    )
 
     def tables_builder(name: str, filters: dict[str, Any]) -> pd.DataFrame:
         if name == "main_t":
@@ -345,7 +474,10 @@ def test_reverse_alt_tables_custom_columns():
 
     client = _FakeClient(tables_builder=tables_builder)
     out = root_ids_to_cell_ids(
-        client=client, cfg=cfg, mat_version=42, datastack="ds_test",
+        client=client,
+        cfg=cfg,
+        mat_version=42,
+        datastack="ds_test",
         root_ids=[100, 200, 999],
     )
     assert out == {100: 10, 200: 20, 999: None}

@@ -25,12 +25,14 @@ The Flask `before_request` hook initializes a per-request stages dict on
 services directly) the timer is a no-op — it doesn't error, just doesn't
 record. That keeps tests free of Flask scaffolding.
 
-Logger name: `cdv.timing`. Configured at INFO with its own StreamHandler
-so the timing line is greppable independently of Flask's request log.
-Production deployments can override with their own `dictConfig`.
+Logger name: `cdv.timing`. Configured at INFO and left propagating to the
+root logger, where `services/observability.py` installs the JSON
+formatter — so the timing payload's fields land as *top-level* JSON keys
+(`total_ms`, `stages`, `datastack`, `request_id`, ...) rather than as a
+JSON string nested inside `message`. Production deployments can override
+with their own `dictConfig`.
 """
 
-import json
 import logging
 import time
 from contextlib import contextmanager
@@ -41,19 +43,41 @@ from flask import g, request
 logger = logging.getLogger("cdv.timing")
 
 
-# Stage-name prefixes that count as "CAVE round-trips" for the rollup.
+# What counts as a "CAVE round-trip" for the rollup.
+#
+# The rule is a NAMING CONVENTION, not a hand-kept list: a stage whose
+# base name ends in `_query` is upstream CAVE work. Every stage name in
+# the codebase already followed this (`synapse_query`, `soma_query`,
+# `decoration_query`, `datastack_info_query`), but the classifier used to
+# match against an explicit tuple — so a new CAVE call whose stage name
+# wasn't added to that tuple was silently attributed to `processing_ms`.
+# That is exactly what happened to the whole `datastacks` blueprint,
+# whose multi-second `/tables` and `/versions` round-trips reported
+# `cave_ms: 0.0`. Name a stage `<thing>_query` and it is classified for
+# free; `test_timing_rollup.py` pins the convention.
+#
+# `_CAVE_STAGE_EXTRA` carries the round-trips that aren't shaped like a
+# query — currently CAVEclient construction, which spends its time in the
+# info-service handshake and http session warmup.
+#
 # Stage labels with `_hit` in them (e.g. `synapse_l1_hit[post]`,
 # `synapse_l2_hit[post]`, `soma_l2_hit`) are cache-lookup latency, not
-# CAVE work, even though they share a prefix word — the suffix-skip
-# below filters them out. Decoration queries are CAVE-bound but the SWR
-# cache means warm-hit short-circuits before any timer wraps them, so
-# anything that does emit a `decoration_query[*]` is a real round-trip.
-_CAVE_STAGE_PREFIXES = (
-    "synapse_query",
-    "soma_query",
-    "decoration_query",
-    "datastack_info_query",
-)
+# CAVE work, even though they share a prefix word — `_is_cache_lookup_stage`
+# filters them out. Decoration queries are CAVE-bound but the SWR cache
+# means warm-hit short-circuits before any timer wraps them, so anything
+# that does emit a `decoration_query[*]` is a real round-trip.
+_CAVE_STAGE_SUFFIX = "_query"
+_CAVE_STAGE_EXTRA = ("cave_client_init",)
+
+
+def _stage_base(name: str) -> str:
+    """Strip the `[variant]` label — `synapse_query[post]` -> `synapse_query`.
+
+    Variants exist so per-direction / per-table calls stay distinguishable
+    in `stages`; the classifier only cares about the base name.
+    """
+    head, _, _ = name.partition("[")
+    return head
 
 
 def _is_cache_lookup_stage(name: str) -> bool:
@@ -61,6 +85,19 @@ def _is_cache_lookup_stage(name: str) -> bool:
     every cache-lookup stage. Centralised so `_classify_cave_ms` and
     `_classify_l2_ms` use the same definition."""
     return "_l1_hit" in name or "_l2_hit" in name or "cache_hit" in name
+
+
+def _is_cave_stage(name: str) -> bool:
+    """True when this stage is upstream CAVE wall-time.
+
+    Cache-lookup stages are excluded first: `soma_l1_hit` short-circuits
+    before any CAVE call, so counting it as CAVE would inflate `cave_ms`
+    on exactly the requests that avoided the round-trip.
+    """
+    if _is_cache_lookup_stage(name):
+        return False
+    base = _stage_base(name)
+    return base.endswith(_CAVE_STAGE_SUFFIX) or base in _CAVE_STAGE_EXTRA
 
 
 def _stage_total(value) -> float:
@@ -73,14 +110,15 @@ def _stage_total(value) -> float:
 
 
 def _classify_cave_ms(stages: dict) -> float:
-    """Sum every stage value matching a CAVE-query prefix into a single
-    rollup. Cache-lookup stages share the prefix word but aren't CAVE
-    work; they're skipped via `_is_cache_lookup_stage`."""
+    """Sum every CAVE round-trip stage into a single rollup.
+
+    Membership follows the `*_query` naming convention (plus the handful
+    of non-query round-trips in `_CAVE_STAGE_EXTRA`). Cache-lookup stages
+    share the prefix word but aren't CAVE work; they're skipped via
+    `_is_cache_lookup_stage`."""
     total = 0.0
     for name, value in stages.items():
-        if not name.startswith(_CAVE_STAGE_PREFIXES):
-            continue
-        if _is_cache_lookup_stage(name):
+        if not _is_cave_stage(name):
             continue
         total += _stage_total(value)
     return round(total, 2)
@@ -88,7 +126,7 @@ def _classify_cave_ms(stages: dict) -> float:
 
 def _classify_cache_l2_ms(stages: dict) -> float:
     """Sum every stage value tagged `*_l2_hit*` — wall-time spent on
-    GCS L2 cache reads (including the unpickle / promote-to-L1 path).
+    GCS L2 cache reads (including the deserialize / promote-to-L1 path).
     Surfaced as its own rollup so a slow request that's actually waiting
     on cold-pod L2 promotion doesn't get misread as CAVE-bound.
 
@@ -192,21 +230,17 @@ def current_stages() -> dict | None:
 
 
 def _configure_logger() -> None:
-    """Idempotent logger setup. Always sets level + propagation (so a host
-    that attaches its own handler before `init_timing` still gets INFO
-    lines through). Only the default StreamHandler is conditional —
-    skipped when the host has already attached one to avoid double output.
+    """Idempotent logger setup: level INFO, propagating to the root.
+
+    This logger deliberately owns no handler. `services/observability.py`
+    installs a single JSON handler on the root logger, and the timing line
+    must go through it — that is what turns the timing payload into
+    top-level JSON fields carrying the request id and the request's
+    `log_context`. A private StreamHandler here would emit a second,
+    unstructured copy of every timing line.
     """
     logger.setLevel(logging.INFO)
-    logger.propagate = False
-    if logger.handlers:
-        return
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s %(name)s %(message)s",
-        datefmt="%H:%M:%S",
-    ))
-    logger.addHandler(handler)
+    logger.propagate = True
 
 
 def init_timing(app) -> None:
@@ -246,9 +280,13 @@ def init_timing(app) -> None:
         cave_ms = _classify_cave_ms(stages)
         cache_l2_ms = _classify_cache_l2_ms(stages)
         processing_ms = round(max(total_ms - cave_ms - cache_l2_ms, 0), 2)
-        # Single JSON payload — easy to grep, easy to parse for charting
-        # later. Path includes the query string-less URL; methods + status
-        # round out the surface.
+        # Emitted via `extra=` so every field is a top-level key on the
+        # JSON record (`stages` lands as a nested object, queryable in
+        # Cloud Logging as `jsonPayload.stages.synapse_query_post`).
+        # `request_id` and the request's `log_context` fields — datastack,
+        # mat_version, root_id, user_id, ticket_minted — are injected by
+        # `observability.RequestContextFilter`, so one timing line answers
+        # both "how long" and "for whom, on what".
         payload = {
             "endpoint": request.path,
             "method": request.method,
@@ -259,5 +297,5 @@ def init_timing(app) -> None:
             "processing_ms": processing_ms,
             "stages": stages,
         }
-        logger.info("request_timing %s", json.dumps(payload, default=str))
+        logger.info("request_timing", extra=payload)
         return response

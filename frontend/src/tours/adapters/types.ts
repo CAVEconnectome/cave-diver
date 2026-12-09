@@ -47,9 +47,13 @@ export interface RecipeKindAdapter<R extends Recipe> {
   /** Discriminator literal — matches `R["kind"]`. */
   kind: R["kind"];
 
-  /** SPA route to navigate to when "Open"ing a recipe of this kind.
-   *  Used by the landing page's Open button and by useApplyRecipe. */
-  openRoute: "/neuron" | "/explore";
+  /** Path to navigate to when "Open"ing a recipe of this kind.
+   *
+   *  A function rather than a constant because a kind's route may be
+   *  path-parameterized: a tables recipe opens `/tables/<table>`, where the
+   *  table name is part of the recipe rather than of its query string.
+   *  Fixed-route kinds ignore the argument. */
+  openPath(recipe: R): string;
 
   /** Read a fresh recipe object from the current URL plus any
    *  adapter-specific extras (e.g. the explorer's Selection bag from

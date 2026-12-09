@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useUrlParam } from "../hooks/useUrlState";
 import type { ColumnGroup, FeatureCategory, PartnerRecord } from "../api/types";
+import { bareColumnKey } from "../plots/columns";
 
 const OPS = ["eq", "ne", "gt", "gte", "lt", "lte", "in", "notin", "nonnull", "null"] as const;
 type Op = (typeof OPS)[number];
@@ -209,6 +210,13 @@ function matchBetweenPair(
 }
 
 interface Props {
+  /** URL param holding the predicate string. Defaults to `cells` (the
+   *  explorer's Filter Scope and /neuron's plot scope). The table browser
+   *  passes `dec_filter`, whose predicates are applied server-side after
+   *  the decoration merge rather than to a cell frame — same grammar,
+   *  different destination. */
+  urlKey?: string;
+
   // The connectivity bundle's column_groups; we surface decoration / cell-type
   // groups as the picker's table choices. Synapse / intrinsic / soma columns
   // aren't exposed here — they aren't `<table>.<col>` qualified, so the
@@ -245,8 +253,11 @@ interface Props {
  * op → value). The full predicate text is the chip label so users learn the
  * grammar by reading their own filters.
  */
-export function CellFilterPanel({ columnGroups, sampleRows, categoriesByTable, availableValues }: Props) {
-  const [raw, setRaw] = useUrlParam("cells");
+export function CellFilterPanel({
+  columnGroups, sampleRows, categoriesByTable, availableValues,
+  urlKey = "cells",
+}: Props) {
+  const [raw, setRaw] = useUrlParam(urlKey);
   const preds = useMemo(() => parseCells(raw), [raw]);
   const items = useMemo(() => mergeBetween(preds), [preds]);
   const [adding, setAdding] = useState(false);
@@ -456,16 +467,12 @@ interface BuilderProps {
 
 // Bare column name from a possibly-dotted column key. Decoration columns ship
 // as `<table>.<col>` in column_groups; cell-type columns sometimes ship bare.
-function bareColumn(c: string): string {
-  return c.includes(".") ? c.split(".").slice(1).join(".") : c;
-}
-
 function PredicateBuilder({ tableGroups, sampleRows, categoriesByTable, availableValues, onCancel, onAdd }: BuilderProps) {
   const [table, setTable] = useState(tableGroups[0]?.name ?? "");
   const tableCols = useMemo(() => {
     const group = tableGroups.find((g) => g.name === table);
     if (!group) return [] as string[];
-    return group.columns.map(bareColumn);
+    return group.columns.map(bareColumnKey);
   }, [tableGroups, table]);
   const [column, setColumn] = useState(tableCols[0] ?? "");
   const [op, setOp] = useState<BuilderOp>("eq");
@@ -519,7 +526,7 @@ function PredicateBuilder({ tableGroups, sampleRows, categoriesByTable, availabl
 
   const onTableChange = (next: string) => {
     setTable(next);
-    const cols = (tableGroups.find((g) => g.name === next)?.columns ?? []).map(bareColumn);
+    const cols = (tableGroups.find((g) => g.name === next)?.columns ?? []).map(bareColumnKey);
     setColumn(cols[0] ?? "");
     setOp("eq");
     setValue("");

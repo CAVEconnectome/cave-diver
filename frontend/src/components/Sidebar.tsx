@@ -22,6 +22,7 @@ import { useApplicableRecipeKinds } from "../tours/useApplicableRecipeKinds";
 import { saveSessionRecipe } from "../tours/sessionRecipe";
 import { ExplorerShareMenu } from "./explore/ExplorerShareMenu";
 import { ShareMenu } from "./ShareMenu";
+import { TablesShareMenu } from "./TablesShareMenu";
 
 interface SidebarProps {
   navigateToView: (family: ViewFamily) => void;
@@ -213,6 +214,7 @@ export function Sidebar({ navigateToView, collapsed, onToggleCollapsed }: Sideba
           </nav>
           {ds && <ShareMenu ds={ds} />}
           {ds && <ExplorerShareMenu ds={ds} />}
+          {ds && <TablesShareMenu ds={ds} />}
           {ds && <SidebarResetView ds={ds} />}
           {ds && <SidebarRecipes ds={ds} mv={mv} />}
         </>
@@ -372,6 +374,7 @@ function recipesSectionLabel(kinds: Set<RecipeKind>): string {
   if (kinds.size === 1) {
     if (kinds.has("connectivity")) return "Neuron Recipes";
     if (kinds.has("explorer")) return "Feature Recipes";
+    if (kinds.has("tables")) return "Table Recipes";
   }
   return "Recipes";
 }
@@ -518,13 +521,8 @@ function PersonalRecipeRow({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    // Slugify title for filename; fall back to the id if the title is
-    // entirely non-alphanumeric.
-    const slug = recipe.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "");
-    a.download = `${slug || recipe.id}.recipe.yaml`;
+    // RecipeRegistry requires the filename stem to equal the recipe id.
+    a.download = `${recipe.id}.yaml`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

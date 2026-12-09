@@ -24,18 +24,31 @@ field-by-field; see *Layered loading* below.
 
 ## Where the YAML lives
 
-The loader checks three locations (last wins on conflict):
+The loader checks two locations:
 
-1. **Repo root** — `config/aligned_volumes/<aligned_volume>.yaml`.
-   Bundled defaults that ship with the source tree and (via hatchling
-   `force-include`) inside the wheel.
-2. **In-wheel copy** — `cave_data_viewer/_bundled_config/aligned_volumes/<aligned_volume>.yaml`.
-   Same content as the repo-root location; resolved this way for
-   pure-wheel installs where the source tree isn't on disk.
-3. **Operator override** — `$CDV_ALIGNED_VOLUME_CONFIG_DIR/<aligned_volume>.yaml`,
-   if the env var is set. Wins over both bundled locations, so a
-   deployment can ship its own spatial calibration without forking
-   the package.
+1. **Runtime config root** — `<repo>/config/aligned_volumes/<aligned_volume>.yaml`.
+   Present in a source checkout that has a `config/` tree, and inside
+   the container as the `/app/config` bind-mount. The wheel and the
+   image ship **no** bundled config: there is no `_bundled_config/`
+   package data and no hatchling `force-include`. The candidate is used
+   only when `<repo>/config/` exists and contains `datastacks/` — in a
+   wheel install the same relative path lands in `<site-packages>/config`,
+   which is not ours.
+2. **Operator override** — `$CDV_ALIGNED_VOLUME_CONFIG_DIR/<aligned_volume>.yaml`,
+   if the env var is set. The variable names the directory that *holds
+   the YAML files* (`config_minnie/aligned_volumes`, not
+   `config_minnie`), so a deployment can bind-mount its own spatial
+   calibration without forking the package.
+
+**Both are read and deep-merged**, in that order — later wins per key,
+nested mappings merge recursively, lists replace. An override that sets
+only `synapse.position_prefix` keeps the base's `spatial:` block and the
+rest of `synapse:`.
+
+The repository's checked-in `config_minnie/` and `config_v1dd/` bundles
+are **examples**. Nothing reads them unless
+`CDV_ALIGNED_VOLUME_CONFIG_DIR` (and its datastack counterpart) point at
+their leaf directories.
 
 The `<aligned_volume>` filename matches the `aligned_volume` field
 returned by `client.info.get_aligned_volume()` for the datastack — not
