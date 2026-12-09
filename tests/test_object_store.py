@@ -88,12 +88,12 @@ def test_round_trip_get_returns_value_and_timestamp():
     # download_as_bytes returns whatever the matching set would have written
     fetched_at = time.time()
     mock_blob.download_as_bytes.return_value = get_codec("table").encode(
-        {1: {"cell_type": "L4"}}, fetched_at
+        {1: [{"cell_type": "L4"}]}, fetched_at
     )
     result = store.get(("ds", 1, "tbl"))
     assert result is not None
     value, ts = result
-    assert value == {1: {"cell_type": "L4"}}
+    assert value == {1: [{"cell_type": "L4"}]}
     assert abs(ts - fetched_at) < 1e-6
 
 
@@ -125,13 +125,13 @@ def test_get_on_unexpected_error_returns_none_and_warns(caplog):
 
 def test_set_writes_codec_encoded_bytes_via_upload():
     store, mock_blob = _build_store_with_mock_client()
-    store.set(("ds", 1, "tbl"), {1: {"cell_type": "L4"}}, fetched_at=12345.0)
+    store.set(("ds", 1, "tbl"), {1: [{"cell_type": "L4"}]}, fetched_at=12345.0)
     assert mock_blob.upload_from_string.called
     call_args = mock_blob.upload_from_string.call_args
     payload = call_args[0][0]  # first positional
     assert payload[:4] == b"PAR1"  # real parquet, not a pickle
     value, ts = get_codec("table").decode(payload)
-    assert value == {1: {"cell_type": "L4"}}
+    assert value == {1: [{"cell_type": "L4"}]}
     assert ts == 12345.0
     # Content-type comes from the codec, so the object is self-describing
     # in the bucket listing.
@@ -165,7 +165,7 @@ def test_set_swallows_errors(caplog):
     store, mock_blob = _build_store_with_mock_client()
     mock_blob.upload_from_string.side_effect = RuntimeError("503")
     with caplog.at_level(logging.WARNING, logger="cdv.cache.gcs"):
-        store.set("k", {1: {"c": "v"}}, fetched_at=time.time())  # must not raise
+        store.set("k", {1: [{"c": "v"}]}, fetched_at=time.time())  # must not raise
     assert any("gcs_set_failed" in r.message for r in caplog.records)
 
 

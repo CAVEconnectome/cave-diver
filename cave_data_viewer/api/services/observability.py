@@ -293,6 +293,16 @@ def _install_json_logging(service_name: str) -> None:
 
     root.setLevel(logging.INFO)
 
+    # Route `warnings.warn` through logging instead of letting it write
+    # straight to stderr. Otherwise a warning lands in the middle of the
+    # JSON stream as raw, multi-line, unparseable text — the source line
+    # plus the echoed statement — which breaks structured log ingestion for
+    # that record. Notably google.auth emits one per client construction,
+    # and any pandas FutureWarning would do the same in production. Routed
+    # here, they arrive as ordinary WARNING records on `py.warnings` and
+    # pick up the JSON formatter and request context like anything else.
+    logging.captureWarnings(True)
+
 
 def init_observability(
     app,

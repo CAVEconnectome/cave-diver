@@ -202,6 +202,25 @@ describe("connection events", () => {
     expect(seen[0]).toMatchObject({ kind: "auth", status: 403 });
   });
 
+  it("carries the accept-form url on a 403 missing_tos", async () => {
+    const seen: ApiEvent[] = [];
+    subscribeApiEvents((e) => seen.push(e));
+    fetchMock.mockResolvedValue(
+      jsonResponse(403, {
+        code: "missing_tos",
+        message: "Need to accept Terms of Service to access resource.",
+        details: { tos_form_url: "https://auth.example/api/v1/tos/3/accept" },
+      }),
+    );
+
+    await expect(apiFetch("/api/v1/thing")).rejects.toThrow();
+    expect(seen[0]).toMatchObject({
+      kind: "auth",
+      status: 403,
+      tosUrl: "https://auth.example/api/v1/tos/3/accept",
+    });
+  });
+
   it("fires an upstream event for code upstream_unavailable", async () => {
     const seen: ApiEvent[] = [];
     subscribeApiEvents((e) => seen.push(e));

@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from cachetools.keys import hashkey
 from flask import Blueprint, current_app, jsonify, request
 
-from ..auth import auth_required
+from ..auth import auth_required, can_view_datastack, datastack_view_required
 from ..errors import ApiError
 from ._helpers import (
     bind_request_context,
@@ -19,6 +19,7 @@ from ..services.datastack_config import (
     load_datastack_config,
 )
 from ..services.keys import is_live
+from ..services.timing import timer
 
 bp = Blueprint("datastacks", __name__, url_prefix="/datastacks")
 
@@ -31,15 +32,24 @@ def list_datastacks():
 
     Source of truth is the set of `<datastack>.yaml` files discoverable
     via :func:`list_configured_datastacks` — the same locations the
-    per-datastack loader searches. Endpoints themselves don't enforce
-    membership (CAVE auth is the security boundary); the picker just
-    reflects what the deployment has configured.
+    per-datastack loader searches — narrowed to the ones the caller may
+    view, so the picker never offers a datastack whose every request would
+    403. This is a convenience filter, not the gate: the gate is
+    `@datastack_view_required` on each `<ds>` route. A datastack whose only
+    obstacle is an unaccepted terms-of-service stays listed (see
+    `can_view_datastack`).
     """
-    return jsonify({"datastacks": list_configured_datastacks()})
+    return jsonify(
+        {
+            "datastacks": [
+                ds for ds in list_configured_datastacks() if can_view_datastack(ds)
+            ]
+        }
+    )
 
 
 @bp.route("/<ds>/info")
-@auth_required
+@datastack_view_required
 def info(ds: str):
     mat_version = request.args.get("mat_version") or None
     bind_request_context(ds, mat_version)
@@ -70,7 +80,7 @@ def info(ds: str):
 
 
 @bp.route("/<ds>/versions")
-@auth_required
+@datastack_view_required
 def versions(ds: str):
     bind_request_context(ds)
     cache = get_table_meta_cache()
@@ -81,7 +91,8 @@ def versions(ds: str):
     mat_version = request.args.get("mat_version") or None
     try:
         client = request_client_or_401(ds, mat_version)
-        metadata = client.materialize.get_versions_metadata()
+        with timer("versions_query"):
+            metadata = client.materialize.get_versions_metadata()
     except ApiError:
         raise
     except Exception as exc:
@@ -154,7 +165,7 @@ def _fetch_view_metadata(
 
 
 @bp.route("/<ds>/tables")
-@auth_required
+@datastack_view_required
 def tables(ds: str):
     cache = get_table_meta_cache()
     # Parse once, up front: `?mat_version=v661` used to reach the bare
@@ -188,7 +199,8 @@ def tables(ds: str):
     # the substituted version.
     effective_version: int | None
     if live_mode:
-        effective_version = latest_valid_mat_version(client)
+        with timer("mat_versions_query"):
+            effective_version = latest_valid_mat_version(client)
         if effective_version is None:
             raise ApiError(
                 502,
@@ -202,7 +214,8 @@ def tables(ds: str):
         effective_version = mv_raw
 
     try:
-        table_names = client.materialize.get_tables()
+        with timer("tables_query"):
+            table_names = client.materialize.get_tables()
     except Exception as exc:
         raise_upstream_or_502(exc, "cave_upstream", "CAVE request failed")
 
@@ -211,7 +224,9 @@ def tables(ds: str):
     # description sidecar.
     table_meta_by_name: dict[str, dict] = {}
     try:
-        for entry in client.materialize.get_tables_metadata(version=effective_version):
+        with timer("tables_metadata_query"):
+            entries = client.materialize.get_tables_metadata(version=effective_version)
+        for entry in entries:
             name = entry.get("table_name")
             if name:
                 table_meta_by_name[name] = entry
@@ -234,12 +249,17 @@ def tables(ds: str):
     # live_query natively, so they're listed unchanged.
     if not live_mode:
         try:
-            view_names = client.materialize.get_views()
+            with timer("views_query"):
+                view_names = client.materialize.get_views()
         except Exception:
             view_names = []
         view_names = sorted(view_names)
         if view_names:
-            with ThreadPoolExecutor(
+            # One stage for the whole fan-out rather than one per view: the
+            # pool workers run outside the request context, where `timer` is
+            # a no-op, and wall time is the honest number here anyway —
+            # summing N parallel per-view calls would overstate `cave_ms`.
+            with timer("view_metadata_query"), ThreadPoolExecutor(
                 max_workers=min(_VIEW_METADATA_WORKERS, len(view_names))
             ) as pool:
                 view_meta = list(
@@ -269,7 +289,7 @@ def tables(ds: str):
 
 
 @bp.route("/<ds>/tours")
-@auth_required
+@datastack_view_required
 def tours(ds: str):
     """Operator-curated recipes for the landing page.
 
@@ -295,7 +315,7 @@ def tours(ds: str):
 
 
 @bp.route("/<ds>/tables/<table>/values")
-@auth_required
+@datastack_view_required
 def table_values(ds: str, table: str):
     """Full-table distinct-string-values lookup, used to populate the SPA's
     category filter dropdowns. Returns `{table, values: {col: [str, ...]}}`

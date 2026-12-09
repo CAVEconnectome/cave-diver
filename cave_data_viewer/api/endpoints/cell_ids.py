@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
 
-from ..auth import auth_required
+from ..auth import datastack_view_required
 from ..errors import ApiError
 from ..services.cell_id import cell_ids_to_root_ids, root_ids_to_cell_ids
 from ..services.datastack_config import check_live_allowed, load_datastack_config
@@ -31,7 +31,7 @@ def _check_id_count(kind: str, ids: list) -> None:
 
 
 @bp.route("/<ds>/cell-ids/lookup", methods=["POST"])
-@auth_required
+@datastack_view_required
 def lookup(ds: str):
     """Body: `{cell_ids?: [...], root_ids?: [...]}`. Returns the corresponding
     mapping(s), with unmapped entries set to null.

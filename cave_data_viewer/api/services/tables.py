@@ -1,4 +1,5 @@
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import pandas as pd
@@ -36,8 +37,17 @@ def is_view_name(client, name: str) -> bool:
     return False
 
 
+# Query params the endpoint consumes itself. Never forwarded to CAVE as a
+# column filter.
+#
+# `dec` / `dec_join_column` / `dec_filter` drive decoration merging. Adding
+# them here means a table with a real column of one of those names becomes
+# unfilterable on that column — the `dec_` prefix keeps the collision
+# surface narrow, and no CAVE schema in practice uses these names.
+# `tests/test_table_filters.py` pins that they never reach CAVE.
 _RESERVED_PARAMS = {"offset", "limit", "mat_version", "is_view",
-                    "select_columns", "split_positions"}
+                    "select_columns", "split_positions",
+                    "dec", "dec_join_column", "dec_filter"}
 
 # Django-style suffixes for range / inequality filters. Map URL suffix → CAVE
 # auto-detect operator key. CAVE's `client.materialize.tables[name](**kwargs)`
@@ -302,3 +312,90 @@ class TableQuery:
         # `run_query` falls back to `now()`.
         from .request_state import current_timestamp
         return run_query(qf, live=live, timestamp=current_timestamp(), **kwargs)
+
+
+# A decoration join key has to be a root_id column: decoration snapshots are
+# keyed by root_id (see `_decoration_df_to_lookup`). Deliberately narrow —
+# joining on an arbitrary column would silently produce an all-null merge.
+_JOIN_COLUMN_PATTERN = re.compile(r"^(?:root_id|[A-Za-z_][A-Za-z0-9_]{0,55}_root_id)$")
+
+# Preferred join column when a table has several. `pt_root_id` is the CAVE
+# convention for "the root this annotation is attached to."
+_PREFERRED_JOIN_COLUMN = "pt_root_id"
+
+
+class AmbiguousJoinColumn(ValueError):
+    """Several root_id columns and no explicit choice.
+
+    Carries `candidates` so the endpoint can put them in the 422 body —
+    a synapse table has both `pre_pt_root_id` and `post_pt_root_id`, and
+    picking one silently would mislabel every merged value.
+    """
+
+    def __init__(self, candidates: list[str]):
+        self.candidates = candidates
+        super().__init__(
+            "several root_id columns to join on: "
+            f"{', '.join(candidates)} — pass dec_join_column to choose"
+        )
+
+
+class NoJoinColumn(ValueError):
+    """No root_id column, so decorations cannot be joined at all."""
+
+
+def validate_join_column_name(raw: str) -> str:
+    """Shape-check an explicit `dec_join_column`.
+
+    Runs before any CAVEclient is built, matching `parse_filters`' "a
+    malformed request is a 422 that costs zero upstream calls" convention.
+    Presence in the frame can only be checked after the query (CAVE is the
+    only source of a view's column list), so that check lives in
+    :func:`resolve_join_column`.
+    """
+    name = raw.strip()
+    if not _JOIN_COLUMN_PATTERN.match(name):
+        raise ValueError(
+            f"join column {raw!r} is not a root_id column; expected "
+            "`root_id` or `<prefix>_root_id`"
+        )
+    return name
+
+
+def find_root_id_columns(columns: Sequence[str]) -> list[str]:
+    """Root-id-shaped columns in `columns`, in their original order."""
+    return [c for c in columns if _JOIN_COLUMN_PATTERN.match(c)]
+
+
+def resolve_join_column(
+    columns: Sequence[str], explicit: str | None = None
+) -> str:
+    """Pick the root_id column to join decoration snapshots on.
+
+    Order of preference:
+
+    1. `explicit` (already shape-checked by
+       :func:`validate_join_column_name`) — must be present in `columns`.
+    2. `pt_root_id`, the CAVE convention.
+    3. The single root-id column, when there is exactly one.
+
+    Raises `KeyError` for an explicit name that isn't in the frame,
+    :class:`NoJoinColumn` when there is no candidate, and
+    :class:`AmbiguousJoinColumn` when there are several and the caller
+    didn't choose.
+    """
+    candidates = find_root_id_columns(columns)
+    if explicit is not None:
+        if explicit not in columns:
+            raise KeyError(explicit)
+        return explicit
+    if _PREFERRED_JOIN_COLUMN in candidates:
+        return _PREFERRED_JOIN_COLUMN
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise NoJoinColumn(
+            "this table has no root_id column, so decoration tables cannot "
+            "be joined onto it"
+        )
+    raise AmbiguousJoinColumn(candidates)

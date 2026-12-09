@@ -100,6 +100,37 @@ def _is_not_found(exc: Exception) -> bool:
     return exc.__class__.__name__ == "NotFound" or "404" in str(exc)
 
 
+# One `storage.Client` per project, shared by every blob store.
+#
+# Each client authenticates on construction, and the service builds a
+# separate store per cache kind (synapse, num_soma, table, spatial features,
+# recipes, ...). Constructing one client apiece meant one OAuth token fetch
+# apiece: HTTP tracing showed 8 POSTs to `oauth2.googleapis.com/token`
+# during a single page load, ~130ms each. The client holds no per-caller
+# state — the bucket and object are arguments to every operation — so one
+# instance serves all of them, and the credentials it caches are reused.
+_shared_clients: dict[Any, Any] = {}
+_shared_clients_lock = threading.Lock()
+
+
+def _shared_storage_client(project) -> Any:
+    with _shared_clients_lock:
+        client = _shared_clients.get(project)
+        if client is None:
+            from google.cloud import storage
+
+            client = storage.Client(project=project)
+            _shared_clients[project] = client
+            logger.info("Initialized shared GCS client (project=%s)", project)
+        return client
+
+
+def reset_shared_storage_clients() -> None:
+    """Drop the shared clients; for tests."""
+    with _shared_clients_lock:
+        _shared_clients.clear()
+
+
 class GcsBlobStore:
     """A strict, lazily initialized byte transport for one GCS prefix."""
 
@@ -121,12 +152,7 @@ class GcsBlobStore:
         if self._client is None:
             with self._client_lock:
                 if self._client is None:
-                    from google.cloud import storage
-
-                    self._client = storage.Client(project=self._project)
-                    logger.info(
-                        "Initialized GCS client for bucket %s", self._bucket_name
-                    )
+                    self._client = _shared_storage_client(self._project)
         return self._client
 
     def object_name(self, relative_name: str) -> str:

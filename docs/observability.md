@@ -65,6 +65,28 @@ means `CDV_GCS_CACHE_BUCKET` did not reach the container;
 The `cave_ms` / `cache_l2_ms` / `processing_ms` split answers "where did the
 time go"; the context fields — bound at handler entry by
 `endpoints/_helpers.py::bind_request_context` — answer "for whom, on what."
+
+**Stage naming is load-bearing.** `cave_ms` is the sum of the stages that
+represent upstream CAVE work, and `processing_ms` is the *residual*
+(`total - cave - l2`). So an unclassified CAVE call doesn't merely go
+missing from `cave_ms` — it is positively reported as in-process compute.
+The classifier therefore keys off a convention rather than a list: **a
+stage whose base name ends in `_query` is a CAVE round-trip.** Name a new
+one `<thing>_query` and it is attributed correctly for free. Two
+qualifications:
+
+- `_CAVE_STAGE_EXTRA` in `services/timing.py` carries round-trips that
+  aren't shaped like a query — currently `cave_client_init`, the
+  CAVEclient construction handshake, which is the single largest
+  attributable cost on a cold request.
+- Stages containing `_l1_hit` / `_l2_hit` / `cache_hit` are cache-lookup
+  latency and are excluded even though they share a prefix word; `_l2_hit`
+  rolls into `cache_l2_ms` instead. The two rollups are disjoint.
+
+Enclosing stages (`endpoint_setup`, `plot_endpoint_setup`) deliberately do
+*not* follow the convention: they wrap `cave_client_init` plus config
+loading, so classifying them too would double-count the same wall time.
+`tests/test_timing_rollup.py` pins all of this.
 `ticket_minted` means the request was served **stale** decorations and a
 background refresh is running: a different story from a request that
 actually paid the CAVE round-trip. `user_id` is the numeric middle-auth id,
@@ -95,7 +117,11 @@ Other WARNING lines worth alerting on, all carrying the request id:
 `decoration_cold_fetch_timeout` (a decoration fetch blew its 300s budget
 and that column rendered blank), `l2_write_dropped` (the bounded L2 writer
 shed a write — GCS is slow or the queue is saturated), and `api_error` for
-any explicitly-raised 5xx.
+any explicitly-raised `ApiError`. `api_error` is ERROR for 5xx and WARNING
+for 4xx: a 4xx is not a service fault, but it still needs a line — a filter
+predicate the SPA keeps re-sending as a 422 is otherwise invisible here,
+leaving only a bare status code in the access log with no way to recover
+the reason.
 
 ## `/stats`
 

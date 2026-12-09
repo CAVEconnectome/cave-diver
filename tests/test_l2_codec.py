@@ -90,23 +90,37 @@ def _check_num_soma_shape(value: Any) -> None:
 
 
 def _check_table_shape(value: Any) -> None:
-    """`_fetch_decoration_table` returns `dict[int, dict[str, Any]]` —
-    one entry per root_id with the table's annotation columns. Records
-    are ragged: a column absent from a record must stay absent, not
-    reappear as a null."""
+    """`_fetch_decoration_table` returns `dict[int, list[dict[str, Any]]]` —
+    EVERY row the table carries for a root, not just the m:1 survivors, so
+    a table that is not m:1 onto cells can be disclosed instead of
+    collapsing silently to blanks.
+
+    Records are ragged: a column absent from a record must stay absent,
+    not reappear as a null. And a root may legitimately carry more than
+    one record — a wide, root-keyed encoding would drop all but one, which
+    is why this kind uses the long layout."""
     assert isinstance(value, dict), f"table fixture must be dict, got {type(value).__name__}"
-    for rid, rec in value.items():
+    for rid, records in value.items():
         assert isinstance(rid, int), f"table key must be int (got {type(rid).__name__})"
-        assert isinstance(rec, dict), f"table value must be dict (got {type(rec).__name__})"
-        for col_name, col_value in rec.items():
-            assert isinstance(col_name, str), (
-                f"table inner key must be str column name (got {type(col_name).__name__})"
+        assert isinstance(records, list), (
+            f"table value must be a list of records (got {type(records).__name__}); "
+            "the snapshot preserves every row for a root"
+        )
+        assert records, f"table root {rid} decoded to an empty record list"
+        for rec in records:
+            assert isinstance(rec, dict), (
+                f"table record must be dict (got {type(rec).__name__})"
             )
-            assert col_value is not None, (
-                f"table record {rid} column {col_name!r} decoded as None; the "
-                "producer scrubs nulls, so a null here means the codec "
-                "invented one"
-            )
+            for col_name, col_value in rec.items():
+                assert isinstance(col_name, str), (
+                    f"table inner key must be str column name "
+                    f"(got {type(col_name).__name__})"
+                )
+                assert col_value is not None, (
+                    f"table record {rid} column {col_name!r} decoded as None; the "
+                    "producer scrubs nulls, so a null here means the codec "
+                    "invented one"
+                )
 
 
 def _check_synapse_shape(value: Any) -> None:

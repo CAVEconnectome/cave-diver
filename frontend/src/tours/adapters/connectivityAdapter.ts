@@ -21,7 +21,7 @@ import type { RecipeKindAdapter, RecipeDiffSummary } from "./types";
 
 export const connectivityAdapter: RecipeKindAdapter<ConnectivityRecipe> = {
   kind: "connectivity",
-  openRoute: "/neuron",
+  openPath: () => "/neuron",
 
   parseFromUrl(params, meta) {
     return parseRecipeFromUrl(params, meta);

@@ -152,7 +152,7 @@ def test_stale_decoration_table_gates_and_then_delivers_its_delta(service):
     )
     assert service.poll_ticket(ticket)["status"] == "in_flight"
 
-    tcache.set(tbl_key, {7: {"cell_type": "new"}})
+    tcache.set(tbl_key, {7: [{"cell_type": "new"}]})
     resp = service.poll_ticket(ticket)
     assert resp["status"] == "ready"
     assert resp["deltas"] == {7: {"cell_type_v1.cell_type": "new"}}
@@ -416,3 +416,125 @@ def test_refresh_cache_still_overwrites_a_warm_entry(service, monkeypatch):
     assert service.cache_for("table", live=False).get(
         _cache_key("ds_x", 1764, "cell_types")
     )[0] == {1: {"cell_type": "v2"}}
+
+
+# --- table-only tickets (the table browser) ---------------------------------
+#
+# `mint_table_ticket` is the first caller to pass `soma_table=None`. That
+# branch existed but had no coverage: `poll_ticket` skips the soma read and
+# the `comparable` check has to still line up (both sides `soma_included`
+# false), or every poll would emit every record as a delta forever.
+
+@pytest.fixture()
+def registered_service():
+    """A DecorationService **registered on the app**.
+
+    `mint_table_ticket` resolves the service through
+    `current_app.extensions["dcv_decoration"]`, so an unregistered instance
+    would mint into the one `create_app` installed and every poll here would
+    read an empty store and report `unknown`.
+
+    Deliberately a new name rather than shadowing the module-level `service`
+    fixture: a same-name redefinition replaces it for *every* test in the
+    module, not just the ones below it.
+    """
+    app = create_app({"GCS_CACHE_BUCKET": None})
+    svc = DecorationService(app)
+    app.extensions["dcv_decoration"] = svc
+    try:
+        with app.app_context():
+            yield svc
+    finally:
+        svc.executor.shutdown(wait=False)
+
+
+def _table_ticket(service, *, served, table_served_at, ds="ds_x", mv=1764):
+    from cave_data_viewer.api.services.decoration import mint_table_ticket
+
+    return mint_table_ticket(
+        ds=ds, mat_version=mv, served=served, table_served_at=table_served_at,
+    )
+
+
+def test_table_only_ticket_goes_in_flight_then_ready(registered_service):
+    """The lifecycle, end to end, with no soma table in play."""
+    cache = registered_service.cache_for("table", live=False)
+    key = _cache_key("ds_x", 1764, "prf")
+    cache.set(key, {10: [{"status": "old"}]})
+    served_at = cache.get_full(key)[2]
+
+    ticket = _table_ticket(
+        registered_service,
+        served={10: {"prf.status": "old"}},
+        table_served_at={"prf": served_at},
+    )
+
+    # The background refresh has not landed yet.
+    assert registered_service.poll_ticket(ticket)["status"] == "in_flight"
+
+    cache.set(key, {10: [{"status": "new"}]})
+    result = registered_service.poll_ticket(ticket)
+    assert result["status"] == "ready"
+    assert result["deltas"] == {10: {"prf.status": "new"}}
+
+
+def test_table_only_ticket_is_minted_on_the_wall_clock(registered_service):
+    """`poll_ticket` computes expiry as `time.time() - minted_at`.
+
+    Minting with `time.monotonic()` (seconds since boot) makes that
+    difference ~1.8e9 seconds, so the ticket reports `expired` on its very
+    first poll and the SPA gives up immediately — silently, because
+    `expired` is a normal terminal state. Asserting the freshly-minted
+    ticket is NOT expired pins the clock choice.
+    """
+    cache = registered_service.cache_for("table", live=False)
+    key = _cache_key("ds_x", 1764, "prf")
+    cache.set(key, {10: [{"status": "old"}]})
+    ticket = _table_ticket(
+        registered_service,
+        served={10: {"prf.status": "old"}},
+        table_served_at={"prf": cache.get_full(key)[2]},
+    )
+    assert registered_service.poll_ticket(ticket)["status"] != "expired"
+
+    stored = registered_service.tickets[ticket]
+    assert abs(time.time() - stored["minted_at"]) < 5, (
+        "minted_at is not on the wall clock; poll_ticket's expiry check "
+        "compares it against time.time()"
+    )
+
+
+def test_table_only_ticket_reports_no_delta_when_values_are_unchanged(registered_service):
+    """A refresh that lands with identical values must produce no wire
+    traffic — the digest comparison has to line up across the
+    `soma_included=False` projection."""
+    cache = registered_service.cache_for("table", live=False)
+    key = _cache_key("ds_x", 1764, "prf")
+    cache.set(key, {10: [{"status": "same"}]})
+    ticket = _table_ticket(
+        registered_service,
+        served={10: {"prf.status": "same"}},
+        table_served_at={"prf": cache.get_full(key)[2]},
+    )
+    # Re-store the same value: `fetched_at` advances, contents don't.
+    cache.set(key, {10: [{"status": "same"}]})
+    result = registered_service.poll_ticket(ticket)
+    assert result["status"] == "ready"
+    assert result["deltas"] == {}
+
+
+def test_table_only_ticket_waits_on_every_stale_table(registered_service):
+    """Two stale tables: one refresh landing is not enough."""
+    cache = registered_service.cache_for("table", live=False)
+    keys = {t: _cache_key("ds_x", 1764, t) for t in ("a", "b")}
+    for t, k in keys.items():
+        cache.set(k, {10: [{"v": "old"}]})
+    ticket = _table_ticket(
+        registered_service,
+        served={10: {"a.v": "old", "b.v": "old"}},
+        table_served_at={t: cache.get_full(k)[2] for t, k in keys.items()},
+    )
+    cache.set(keys["a"], {10: [{"v": "new"}]})
+    assert registered_service.poll_ticket(ticket)["status"] == "in_flight"
+    cache.set(keys["b"], {10: [{"v": "new"}]})
+    assert registered_service.poll_ticket(ticket)["status"] == "ready"

@@ -43,19 +43,41 @@ from flask import g, request
 logger = logging.getLogger("cdv.timing")
 
 
-# Stage-name prefixes that count as "CAVE round-trips" for the rollup.
+# What counts as a "CAVE round-trip" for the rollup.
+#
+# The rule is a NAMING CONVENTION, not a hand-kept list: a stage whose
+# base name ends in `_query` is upstream CAVE work. Every stage name in
+# the codebase already followed this (`synapse_query`, `soma_query`,
+# `decoration_query`, `datastack_info_query`), but the classifier used to
+# match against an explicit tuple — so a new CAVE call whose stage name
+# wasn't added to that tuple was silently attributed to `processing_ms`.
+# That is exactly what happened to the whole `datastacks` blueprint,
+# whose multi-second `/tables` and `/versions` round-trips reported
+# `cave_ms: 0.0`. Name a stage `<thing>_query` and it is classified for
+# free; `test_timing_rollup.py` pins the convention.
+#
+# `_CAVE_STAGE_EXTRA` carries the round-trips that aren't shaped like a
+# query — currently CAVEclient construction, which spends its time in the
+# info-service handshake and http session warmup.
+#
 # Stage labels with `_hit` in them (e.g. `synapse_l1_hit[post]`,
 # `synapse_l2_hit[post]`, `soma_l2_hit`) are cache-lookup latency, not
-# CAVE work, even though they share a prefix word — the suffix-skip
-# below filters them out. Decoration queries are CAVE-bound but the SWR
-# cache means warm-hit short-circuits before any timer wraps them, so
-# anything that does emit a `decoration_query[*]` is a real round-trip.
-_CAVE_STAGE_PREFIXES = (
-    "synapse_query",
-    "soma_query",
-    "decoration_query",
-    "datastack_info_query",
-)
+# CAVE work, even though they share a prefix word — `_is_cache_lookup_stage`
+# filters them out. Decoration queries are CAVE-bound but the SWR cache
+# means warm-hit short-circuits before any timer wraps them, so anything
+# that does emit a `decoration_query[*]` is a real round-trip.
+_CAVE_STAGE_SUFFIX = "_query"
+_CAVE_STAGE_EXTRA = ("cave_client_init",)
+
+
+def _stage_base(name: str) -> str:
+    """Strip the `[variant]` label — `synapse_query[post]` -> `synapse_query`.
+
+    Variants exist so per-direction / per-table calls stay distinguishable
+    in `stages`; the classifier only cares about the base name.
+    """
+    head, _, _ = name.partition("[")
+    return head
 
 
 def _is_cache_lookup_stage(name: str) -> bool:
@@ -63,6 +85,19 @@ def _is_cache_lookup_stage(name: str) -> bool:
     every cache-lookup stage. Centralised so `_classify_cave_ms` and
     `_classify_l2_ms` use the same definition."""
     return "_l1_hit" in name or "_l2_hit" in name or "cache_hit" in name
+
+
+def _is_cave_stage(name: str) -> bool:
+    """True when this stage is upstream CAVE wall-time.
+
+    Cache-lookup stages are excluded first: `soma_l1_hit` short-circuits
+    before any CAVE call, so counting it as CAVE would inflate `cave_ms`
+    on exactly the requests that avoided the round-trip.
+    """
+    if _is_cache_lookup_stage(name):
+        return False
+    base = _stage_base(name)
+    return base.endswith(_CAVE_STAGE_SUFFIX) or base in _CAVE_STAGE_EXTRA
 
 
 def _stage_total(value) -> float:
@@ -75,14 +110,15 @@ def _stage_total(value) -> float:
 
 
 def _classify_cave_ms(stages: dict) -> float:
-    """Sum every stage value matching a CAVE-query prefix into a single
-    rollup. Cache-lookup stages share the prefix word but aren't CAVE
-    work; they're skipped via `_is_cache_lookup_stage`."""
+    """Sum every CAVE round-trip stage into a single rollup.
+
+    Membership follows the `*_query` naming convention (plus the handful
+    of non-query round-trips in `_CAVE_STAGE_EXTRA`). Cache-lookup stages
+    share the prefix word but aren't CAVE work; they're skipped via
+    `_is_cache_lookup_stage`."""
     total = 0.0
     for name, value in stages.items():
-        if not name.startswith(_CAVE_STAGE_PREFIXES):
-            continue
-        if _is_cache_lookup_stage(name):
+        if not _is_cave_stage(name):
             continue
         total += _stage_total(value)
     return round(total, 2)

@@ -19,7 +19,7 @@ from typing import Any
 
 from flask import Blueprint, current_app, jsonify, request, send_file
 
-from ..auth import auth_required
+from ..auth import auth_required, datastack_view_required, require_datastack_view
 
 logger = logging.getLogger("cdv.endpoints.examples")
 
@@ -53,6 +53,11 @@ def list_examples() -> Any:
     kind_filter = request.args.get("kind")
     if not ds:
         return jsonify({"items": [], "hidden_count": 0})
+    # `ds` arrives as a query arg here, so the URL-kwarg decorator can't
+    # see it; same gate, applied by hand.
+    denied = require_datastack_view(ds)
+    if denied is not None:
+        return denied
 
     registry = current_app.extensions.get("dcv_recipe_registry")
     if registry is None:
@@ -76,7 +81,7 @@ def list_examples() -> Any:
 
 
 @examples_bp.route("/<ds>/<eid>", methods=["GET"])
-@auth_required
+@datastack_view_required
 def get_example(ds: str, eid: str) -> Any:
     registry = current_app.extensions.get("dcv_recipe_registry")
     if registry is None:
@@ -97,7 +102,7 @@ def get_example(ds: str, eid: str) -> Any:
 
 
 @examples_bp.route("/<ds>/_assets/<filename>", methods=["GET"])
-@auth_required
+@datastack_view_required
 def get_asset(ds: str, filename: str) -> Any:
     registry = current_app.extensions.get("dcv_recipe_registry")
     if registry is None:

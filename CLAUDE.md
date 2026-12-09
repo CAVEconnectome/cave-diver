@@ -180,7 +180,7 @@ references a section in this file.
 ### Backend: `cave_data_viewer/api/`
 
 `create_app()` in `api/__init__.py` builds a Flask app with:
-- `middle_auth_client` decorators (Tourguide-pattern) on every endpoint, except when `CDV_DEV_AUTH_BYPASS=1`
+- `middle_auth_client` decorators on every endpoint, except when `CDV_DEV_AUTH_BYPASS=1` — `@datastack_view_required` on anything that names a datastack, bare `@auth_required` only where no datastack content is returned (see "Datastack permission")
 - a custom `NumpyJSONProvider` that handles numpy scalars and `pd.NA` (a `pd.NA → None` rule was added because pandas nullable dtypes leak into JSON otherwise)
 - per-pod in-process caches (`api/caches.py`); horizontal scaling expects sticky-session ingress for the synapse cache and the decoration poll tickets (both per-process), with the GCS L2 cache covering cross-pod sharing
 
@@ -212,7 +212,106 @@ Services in `api/services/` are the orchestration layer: `neuron.py` builds the 
 - Two ticket-readiness invariants worth remembering: (1) **freshness ≠ readiness** — readiness is a timestamp comparison against *what this request served* (`fetched_at > served_fetched_at`), never `freshness == "fresh"` and never a mint-time watermark; a refresh that lands before the ticket is minted (including one an earlier request started, which `RevalidationExecutor.submit` dedups against) must still count as ready. (2) revalidation closures must default-arg-capture all variables they reference, otherwise the cache reassign in the outer scope poisons every in-flight closure (this is the late-binding bug from phase c).
 - Poll statuses are `ready` / `in_flight` / `expired` (ticket exists, its refresh never landed inside the deadline) / `unknown` (no such ticket on this pod). Poll reads **L1 only** — it must never turn into a synchronous GCS read — and tickets store a per-root digest of what was served, not the served rows. The SPA polls on a capped backoff and, on any non-`ready` terminal state, marks the bundle `decoration_status: "stale"` *without* invalidating; invalidating there is an amplification loop.
 - There is **no background warmer** and no service-side CAVE credential. Every CAVE query runs under the requesting user's token; caches fill from real traffic. `cdv-warm-cache` only marks a mat version long-lived in GCS.
+- **Server-metadata caching is caveclient's job now** (`api/cave.py`).
+  Building a CAVEclient is per-request and was the single largest cost in
+  the service — ~980ms warm, all of it re-fetching answers the pod already
+  had. The lookups involved (info payload, each service's API and software
+  versions, the materialization version list) describe the *deployment*,
+  not the caller, so caveclient caches them process-wide. Warm construction
+  is now ~0.2ms. `configure_server_metadata_cache()` turns it on at startup
+  via `servermeta.enable_server_cache()`; the applied config appears in
+  `startup_summary` (`cave_metadata_cache`). Upstream ships it **off** by
+  default, so scripts and unit tests importing this package are unaffected.
+
+  Upstream's surface is deliberately small, and the shape below is what it
+  supports — do not try to reintroduce finer control here:
+
+  - **Two TTL buckets, not per-category.** `ttl_fast`
+    (`CDV_CAVE_VERSIONS_CACHE_TTL_SECONDS`, 300s) governs the
+    materialization *version list* and the per-version metadata listing
+    (caveclient 8.3.0 moved the latter into the fast bucket); `ttl_slow`
+    (`CDV_CAVE_SLOW_CACHE_TTL_SECONDS`, 1h) governs everything else. The
+    slow default is the *shortest* of the values this service used to set
+    individually, so collapsing the buckets cannot make anything staler.
+  - **Table and version metadata are cached unconditionally**
+    (`servermeta.ALWAYS_ON`), independent of the switch.
+  - **The 30s metadata timeout still applies** — it is
+    `servermeta.METADATA_TIMEOUT`, no longer a knob. "Not configurable" is
+    not "not enforced".
+  - **`/stats` has no hit/miss counters**; upstream removed the registry.
+    `cave_metadata_cache` reports `counters_available: false` plus
+    `enabled`, rather than zeros that could never increment.
+  - **`invalidate_server_cache` scopes by server address only** — not by datastack or
+    category. `refresh_client_caches(server_address)` and the
+    `_pin_mat_version` retry therefore drop the whole process's cached
+    metadata. Fine on those rare paths; don't call them on a hot one.
+
+  Entries are shared across auth tokens — any user who can reach a datastack
+  sees the same metadata. That sharing is only safe because every
+  datastack route checks the caller's `view` permission *before* a client
+  is built or a cache is read (see "Datastack permission" below), which is
+  the case upstream's warning carves out. Set
+  `CDV_CAVE_TOKEN_SCOPED=1` to key datastack-scoped entries per token
+  instead (renamed from `..._INFO`: it covers every datastack-scoped entry,
+  not just the info payload).
+
+  This replaced four hand-rolled caches here plus two monkey-patches of
+  `caveclient.base`. Don't reintroduce them — if something is missing,
+  it belongs upstream in `caveclient.servermeta`.
+- **Don't "move the version to query time"** to avoid the version pin.
+  `client.materialize.tables` — the entry point for every synapse,
+  decoration and cell_id query — builds its TableManager from
+  `get_tables_metadata()` with no version argument, which falls back to
+  `self.version`. Unpinning it both reintroduces a round-trip
+  (`most_recent_version()`) and resolves table metadata against the *latest*
+  version while the query runs against the requested one.
+- **Stale cached metadata is corrected by a cold refresh, not by short TTLs.**
+  `cave.refresh_client_caches(server_address)` delegates to
+  `servermeta.invalidate_server_cache` so the next client build is cold; `_pin_mat_version` already does this
+  automatically when a version is rejected against a cached list (a
+  materialization published inside the TTL window), retrying once before
+  surfacing the error. Prefer that pattern over shrinking TTLs.
+- **Diagnosing client-construction latency**: `CDV_CAVE_TRACE_HTTP=1` logs
+  one line per outbound caveclient HTTP request (method, URL, wall time) on
+  `cdv.cave.http`. These costs sit several layers below anything this
+  service calls directly, so the trace is the only practical way to find
+  them.
+- **One shared `google.cloud.storage.Client` per project**
+  (`services/blob_store.py`). Each client authenticates on construction, and
+  there is a blob store per cache kind — separate clients meant 8 OAuth
+  token fetches per page load.
 - **Optional GCS L2 cache** (`services/object_store.py` + `services/swr.py:LayeredSwrCache`). When `CDV_GCS_CACHE_BUCKET` is set, the two decoration mat caches (`num_soma_mat`, `table_decorations_mat`) and the synapse-df `query_cache` persist to GCS. Cold pods promote L2 entries to L1 with the **original `fetched_at` preserved** (via `SwrCache.set_with_timestamp`) so freshness still reflects the CAVE query time, not the GCS read time. Synapse L2 uses a separate `dcv_l2_writer` `ThreadPoolExecutor` (not `RevalidationExecutor`) — synapse writes need no app context or per-key dedup. **Sticky-session ingress stays load-bearing** for the decoration poll tickets (per-process: a ticket minted on pod A is invisible to pod B, which answers `unknown`), and is a performance win for the synapse/spatial caches; L2 covers cross-pod *data* sharing, so a pod loss mid-render costs ~30ms × 2 GCS reads instead of multi-second CAVE refetches. Bucket lifecycle rules are owned by the Helm chart, not by this repo, and match `<CDV_GCS_CACHE_PREFIX>default/` (2 days) and `<CDV_GCS_CACHE_PREFIX>longlived/` (730 days). In-app TTL applies only to SWR kinds (via `fetched_at`); immutable kinds have no in-app expiry and rely on the lifecycle rule alone.
+
+### Datastack permission (`api/auth.py`)
+
+`@auth_required` proves only that a token maps to *some* user on the auth
+server. It does not check that the user may read the datastack. The
+materialization engine makes that check, but a warm cache hit never
+reaches it — so this service checks `view` itself, before serving anything.
+
+- **Every route with a `<ds>` URL argument uses `@datastack_view_required`.**
+  It runs middle-auth's own `auth_requires_permission("view", ...)` logic
+  with `resource_namespace="datastack"` — the same check as the
+  materialization engine's `api2.py`. Permission is datastack-level
+  because CAVE has no per-table ACL.
+- **Routes that get the datastack another way call
+  `require_datastack_view(ds)` by hand**: `/decorations/poll` (from the
+  ticket) and the examples list (from `?ds=`). Return its result if it is
+  not `None` — a browser navigation missing terms-of-service gets a redirect.
+- **`GET /datastacks` is filtered** through `can_view_datastack`. That is a
+  picker convenience, not the gate. A datastack blocked only by an
+  unaccepted terms-of-service stays listed so the user can reach the
+  accept link (the SPA banner renders it from the 403 `missing_tos` body).
+- **Cost and revocation.** middle-auth caches token → user and
+  (datastack, token) → dataset for `TOKEN_CACHE_TTL` (300s): no extra
+  network call when warm, and revocation takes effect within 5 minutes,
+  the same as on the materialization engine. No service credential — the
+  dataset lookup runs under the caller's token.
+- **`cache_alias` sits on this path.** The check runs on the
+  datastack in the URL; an alias makes two datastacks share cache entries.
+  Only alias datastacks whose shared tables are readable by both audiences.
+- `tests/test_datastack_permission.py::test_every_ds_route_is_gated` walks
+  the URL map, so a new `<ds>` route without the decorator fails the suite.
 
 ### CAVEclient interaction
 

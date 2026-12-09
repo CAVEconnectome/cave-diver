@@ -10,7 +10,12 @@
  */
 
 import { useState, type MouseEvent } from "react";
-import { classify, profileToFilterKind, type FilterKind } from "../plots/columns";
+import {
+  bareColumnKey,
+  classify,
+  profileToFilterKind,
+  type FilterKind,
+} from "../plots/columns";
 
 /**
  * Legacy alias — the new shared classifier (`plots/columns.ts`) returns
@@ -84,6 +89,21 @@ export function columnDisplayName(
 ): string {
   if (col in SYNTHETIC_COLUMN_LABELS) return SYNTHETIC_COLUMN_LABELS[col];
   return displayName(col, providerOverrides);
+}
+
+/** Header label for a column key that may be `<table>.<col>` (a merged
+ *  decoration column) or bare (`<col>` — intrinsic / synapse / soma).
+ *
+ *  Strips the table prefix and applies `columnDisplayName`, so a grouped
+ *  header can show `status_axon` under a `proofreading_status_and_strategy`
+ *  group label instead of repeating the table name in every cell header.
+ *  Shared by the `/neuron` partners table and the table browser's attached
+ *  column groups so the two headers read identically. */
+export function bareColumnName(
+  key: string,
+  providerOverrides?: Record<string, string>,
+): string {
+  return columnDisplayName(bareColumnKey(key), providerOverrides);
 }
 
 export function formatCell(v: unknown): string {

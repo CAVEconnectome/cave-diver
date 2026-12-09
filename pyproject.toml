@@ -22,7 +22,7 @@ classifiers = [
 ]
 dependencies = [
     # Core CAVE stack — bumped for TableManager (8.x) and the modern nglui helpers (4.x).
-    "caveclient>=8.0.1,<9",
+    "caveclient>=8.3.0,<9",
     "nglui>=4.7.4,<5",
     "standard-transform>=1,<2",
     # New API backend
@@ -31,7 +31,7 @@ dependencies = [
     "flask-cors>=4.0,<5",
     "pydantic>=2.5,<3",
     "pyyaml>=6.0,<7",
-    "cachetools>=5.3,<6",
+    "cachetools>=6.0",  # 6.0 adds `cached(condition=...)`, used by caveclient servermeta
     "gunicorn>=21.2",
     # Data + plotting (server emits Plotly figure JSON)
     "pandas<4",

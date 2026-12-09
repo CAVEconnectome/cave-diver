@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
 
-from ..auth import auth_required
+from ..auth import auth_required, datastack_view_required
 from ..errors import ApiError
 from ._helpers import (
     bind_request_context,
@@ -16,7 +16,8 @@ from ..services.datastack_config import (
 )
 from ..services.embeddings import FeatureTableQuery, source_for as feature_source_for
 from ..services.neuron import NeuronQuery
-from ..services.plots import _parse_cells_param, load_plot_specs, resolve_plot
+from ..services.cell_filters import parse_cell_filters
+from ..services.plots import load_plot_specs, resolve_plot
 from ..services.spatial import build_spatial_provider
 from ..services.timing import timer
 
@@ -52,7 +53,7 @@ def list_plot_specs():
 
 
 @bp.route("/<ds>/plots/<spec_name>", methods=["POST"])
-@auth_required
+@datastack_view_required
 def make_plot(ds: str, spec_name: str):
     body = request.get_json(silent=True) or {}
     decoration_tables = body.get("decoration_tables") or []
@@ -93,7 +94,7 @@ def make_plot(ds: str, spec_name: str):
     # predicate are auto-added to decoration_tables so the user doesn't have
     # to also "show" them.
     try:
-        cell_filters = _parse_cells_param(request.args.get("cells"))
+        cell_filters = parse_cell_filters(request.args.get("cells"))
     except ValueError as exc:
         raise ApiError(422, "cells_invalid", str(exc)) from exc
 

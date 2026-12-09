@@ -343,7 +343,13 @@ _RETENTION_CLASSES: tuple[str, ...] = ("default", "longlived")
 # set(l2_codec.CODECS.keys())`. Enforced in `build_l2_stores`.
 _CACHE_VERSIONS: dict[str, str] = {
     "num_soma": "v2",
-    "table": "v2",
+    # v3: decoration snapshots became `{root_id: [record, ...]}` — every row
+    # CAVE returned for a root, not just the m:1 survivors — so a table that
+    # is not m:1 onto cells can be disclosed instead of silently collapsing
+    # to blanks. Both the fetcher's output shape and the codec's on-disk
+    # layout changed (wide -> long), which is two of the bump criteria
+    # above. The v2 subtree is simply never read again.
+    "table": "v3",
     "synapse": "v2",
     "spatial_features": "v2",
     "unique_values": "v2",

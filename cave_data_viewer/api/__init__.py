@@ -102,6 +102,13 @@ def _report_startup_config(app: Flask) -> None:
     )
     from .. import __version__
 
+    # Configure caveclient's server-metadata cache before any client is
+    # built. Off unless enabled here, so scripts and tests importing the
+    # package are unaffected.
+    from .cave import configure_server_metadata_cache
+
+    metadata_cache = configure_server_metadata_cache()
+
     with app.app_context():
         report = startup_config_report()
         bucket = app.config.get("GCS_CACHE_BUCKET")
@@ -118,6 +125,7 @@ def _report_startup_config(app: Flask) -> None:
                 "dev_auth_bypass": is_dev_bypass(),
                 "cors_origins": list(app.config.get("CORS_ORIGINS") or []),
                 "max_partners": app.config.get("MAX_PARTNERS"),
+                "cave_metadata_cache": metadata_cache,
                 "workers": os.environ.get("CDV_WORKERS"),
                 "threads": os.environ.get("CDV_THREADS"),
             },

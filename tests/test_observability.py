@@ -217,3 +217,42 @@ def test_request_id_is_available_to_later_before_request_hooks():
 
     app.test_client().get("/x")
     assert seen and seen[0]
+
+
+def test_init_enables_warning_capture(obs_app):
+    """`warnings.warn` must not bypass the JSON stream.
+
+    Uncaptured, a warning goes straight to stderr as raw multi-line text
+    (source line + echoed statement) interleaved with the JSON records,
+    which breaks structured ingestion for whatever parses the stream.
+    google.auth emits one per client construction, so this is not
+    hypothetical.
+
+    Asserted via logging's capture flag rather than by calling
+    `warnings.warn`: pytest's own warnings plugin swaps `showwarning` for
+    the duration of each test, so an end-to-end warn/observe here would be
+    testing the plugin, not us. `_warnings_showwarning` is non-None exactly
+    while `captureWarnings(True)` is in effect.
+    """
+    assert logging._warnings_showwarning is not None
+
+
+def test_a_captured_warning_renders_as_one_json_line(obs_app):
+    """A `py.warnings` record must survive the formatter intact — warnings
+    are multi-line by nature, and a raw newline would split one event across
+    two log lines."""
+    formatter = JsonFormatter(service="test-service")
+    record = logging.LogRecord(
+        name="py.warnings",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="%s:113: UserWarning: quota project missing\n  warnings.warn(_MSG)",
+        args=(),
+        exc_info=None,
+    )
+    rendered = formatter.format(record)
+    assert "\n" not in rendered
+    payload = json.loads(rendered)
+    assert payload["severity"] == "WARNING"
+    assert "quota project missing" in payload["message"]

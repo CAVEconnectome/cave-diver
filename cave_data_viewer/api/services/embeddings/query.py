@@ -98,7 +98,7 @@ class FeatureTableQuery:
         with timer("embedding_frame_load"):
             df = load_feature_table_frame(self.datastack, self.feature_table).copy()
         # Normalize the id column so downstream code (resolve_plot,
-        # _apply_cell_filters, universe-color lookup) can read a single
+        # apply_cell_filters, universe-color lookup) can read a single
         # canonical name regardless of how the manifest declared it.
         if self.feature_table.id_column != "cell_id":
             df = df.rename(columns={self.feature_table.id_column: "cell_id"})

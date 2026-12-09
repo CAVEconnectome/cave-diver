@@ -1,10 +1,13 @@
 """Per-user recipe storage backed by GCS.
 
 Personal recipes are YAML documents saved per (user, datastack,
-recipe_id). Two kinds today:
+recipe_id). Three kinds today:
 
 - `kind: connectivity` — decoration_tables, plots, cells, hide/show/coll
   arrays. The original /neuron overlay shape.
+- `kind: tables` — a single nested `tables:` block holding the table
+  browser's view state (table name, attached decoration tables, join
+  column, base + merged filters, sort, collapsed groups, row limit).
 - `kind: explorer` — a single nested `explorer:` block holding the
   /explore workspace state (feature_table id, embedding id, scatter
   bindings, similarity/growth controls, decorations, AND the
@@ -106,7 +109,7 @@ SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({1})
 # datastack_config) so the storage layer has no Pydantic-model dep — the
 # allowlist is intentionally small and changes only when a new kind is
 # introduced.
-ALLOWED_KINDS: frozenset[str] = frozenset({"connectivity", "explorer"})
+ALLOWED_KINDS: frozenset[str] = frozenset({"connectivity", "explorer", "tables"})
 
 # Field-length sanity caps (defense in depth — not schema validation).
 # These bound the on-disk shape regardless of what the SPA sends.
@@ -155,6 +158,27 @@ _EXPLORER_FIELD_LIMITS: dict[str, int | tuple[int, int]] = {
     "sel_filters": (200, 200),
     "growth_features": (500, 200),
     "selection": (100_000, 32),
+}
+
+# Bounds applied to the nested `tables:` mapping (the table-browser kind).
+#
+# `limit` is deliberately ABSENT. `_enforce_limits_map` has no integer
+# branch — a scalar int hits its `must be a string` path — and the row limit
+# is already bounded twice over: the SPA clamps `?limit=` to
+# [20_000, 200_000] and the endpoint clamps again server-side. Adding an int
+# branch to a shallow defense-in-depth helper for one field is scope creep.
+#
+# `filters` holds raw URL grammar entries (`<col>[__gte|__lte]=<value>`),
+# which is why it's a list-of-strings like `sel_filters` rather than a
+# nested mapping: it needs no new recursion branch, and it round-trips the
+# URL with zero re-encoding.
+_TABLES_FIELD_LIMITS: dict[str, int | tuple[int, int]] = {
+    "table": 128,
+    "dec_filter": 1_000,
+    "decoration_tables": (16, 128),
+    "filters": (200, 300),
+    "sort": (16, 200),
+    "coll": (64, 200),
 }
 
 
@@ -368,6 +392,8 @@ _KNOWN_FIELDS: tuple[str, ...] = (
     "coll",
     # explorer-shape top-level (single nested block)
     "explorer",
+    # tables-shape top-level (single nested block)
+    "tables",
     "saved_at",
 )
 
@@ -390,6 +416,7 @@ _DISK_ORDER: tuple[str, ...] = (
     "coll",
     "plots",
     "explorer",
+    "tables",
 )
 
 
@@ -446,8 +473,8 @@ def _ordered_for_disk(d: dict) -> dict:
 
 def _enforce_field_limits(d: dict) -> None:
     """Enforce top-level field caps from `_FIELD_LIMITS`, then recurse
-    one level into `explorer:` (if present) using
-    `_EXPLORER_FIELD_LIMITS`. Other nested mappings (e.g. individual
+    one level into `explorer:` / `tables:` (if present) using their
+    respective limit maps. Other nested mappings (e.g. individual
     `plots` entries) are not recursed into — the bounding is
     intentionally shallow, with the per-PUT byte cap in the endpoint
     as the real defense for adversarial payloads."""
@@ -455,6 +482,9 @@ def _enforce_field_limits(d: dict) -> None:
     nested_explorer = d.get("explorer")
     if isinstance(nested_explorer, dict):
         _enforce_limits_map(nested_explorer, _EXPLORER_FIELD_LIMITS, prefix="explorer.")
+    nested_tables = d.get("tables")
+    if isinstance(nested_tables, dict):
+        _enforce_limits_map(nested_tables, _TABLES_FIELD_LIMITS, prefix="tables.")
 
 
 def _enforce_limits_map(

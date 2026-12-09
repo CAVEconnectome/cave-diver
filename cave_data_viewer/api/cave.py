@@ -9,11 +9,14 @@ service account in production). All anonymous calls log a reason for audit.
 
 import logging
 import os
+import threading
+import time
 from urllib.parse import urlparse
 
 import caveclient.session_config as _cc_session_config
-from caveclient import CAVEclient
-from caveclient.tools.caching import CachedClient
+from caveclient import CAVEclient, servermeta
+
+from .services.timing import timer
 
 logger = logging.getLogger("cdv.cave")
 audit_logger = logging.getLogger("cdv.audit")
@@ -110,6 +113,57 @@ def _install_global_session_timeout() -> None:
 _install_global_session_timeout()
 
 
+# --- Optional HTTP tracing --------------------------------------------------
+#
+# Set `CDV_CAVE_TRACE_HTTP=1` to log one line per outbound HTTP request made
+# by caveclient (method, URL, wall time), tagged with the request id. Off by
+# default — it is a diagnostic for "where is client construction spending
+# its time", which is otherwise near-impossible to answer: the calls happen
+# deep inside caveclient's lazily-constructed sub-clients, several layers
+# below anything this service calls directly.
+#
+# Patched at `Session.send` rather than `Session.request` so it also catches
+# the bare `requests.get` calls caveclient makes outside any session.
+_TRACE_HTTP = os.environ.get("CDV_CAVE_TRACE_HTTP", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+http_logger = logging.getLogger("cdv.cave.http")
+
+
+def _install_http_trace() -> None:
+    if not _TRACE_HTTP:
+        return
+    import requests.sessions
+
+    original = requests.sessions.Session.send
+    if getattr(original, "_cdv_traced", False):
+        return
+
+    def send(self, request, **kwargs):
+        started = time.perf_counter()
+        try:
+            return original(self, request, **kwargs)
+        finally:
+            http_logger.info(
+                "cave_http %s %s %.1fms",
+                request.method,
+                request.url,
+                (time.perf_counter() - started) * 1000,
+            )
+
+    send._cdv_traced = True
+    requests.sessions.Session.send = send
+
+
+try:
+    _install_http_trace()
+except Exception:  # pragma: no cover - never break import
+    logger.exception("failed to install CAVE HTTP tracing")
+
+
 def _ensure_scheme(server_address: str) -> str:
     if not urlparse(server_address).scheme:
         return f"https://{server_address}"
@@ -135,6 +189,194 @@ def _apply_session_timeouts(client, connect_timeout: float, read_timeout: float)
             logger.exception("failed to install default CAVE session timeout")
 
 
+# --- Server-metadata caching ------------------------------------------------
+#
+# Building a CAVEclient is per-request, and the lookups it performs — the
+# info-service payload, each service's API and software versions, the
+# materialization version list — describe the *deployment*, not the caller.
+# caveclient caches them process-wide when asked; without it, warm client
+# construction cost ~980ms per request, essentially all of it re-fetching
+# answers the pod already had.
+#
+# Caching is opt-in upstream and stays off unless configured here, so
+# scripts and unit tests that import this module get unchanged behaviour.
+#
+# Entries are shared across auth tokens: any user who can reach a datastack
+# sees the same metadata. That is safe because every datastack route checks
+# the caller's `view` permission first (`auth.datastack_view_required`). Set
+# `CDV_CAVE_TOKEN_SCOPED_INFO=1` to key the info payload per token instead,
+# for a deployment where tokens in one process have genuinely different
+# permissions on the same datastack.
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def configure_server_metadata_cache() -> dict:
+    """Turn on caveclient's server-metadata cache. Call once at startup.
+
+    Returns the configuration applied, for the startup log.
+
+    Upstream simplified this surface: what used to be a per-category TTL map
+    is now two buckets, and the tuning knobs collapsed to four.
+
+    - **Per-category TTLs became `ttl_slow` / `ttl_fast`.** Only the
+      materialization *version list* and the per-version metadata listing
+      are fast-changing; API versions, service
+      versions, the info payload and table metadata all share `ttl_slow`.
+      The defaults below keep this service no *staler* than its previous
+      settings allowed: `ttl_slow` takes the shortest of the old slow group
+      (info and server version, both 1h) rather than the longest.
+    - **The metadata timeout is no longer configurable**, but it is still
+      enforced — `servermeta.METADATA_TIMEOUT` is 30s, the same bound this
+      service used to set. Nothing was lost, only the knob.
+    - **`eager_server_version` is gone**; lookups are lazy, which is what
+      this service already asked for.
+    - **Table and version metadata are now cached unconditionally**
+      (`servermeta.ALWAYS_ON`), independent of this switch, as they were
+      before the cache existed.
+
+    On the authorization warning upstream attaches to enabling this: with
+    caching on, a caller whose token lacks access to a datastack can still
+    read the cached info payload. That is safe here because every datastack
+    route is gated by `@datastack_view_required` — a middle-auth `view`
+    permission check on the datastack, not merely authentication — *before*
+    a client is built, which is the "service endpoint guarded by an
+    authorization decorator" case upstream describes. Bare `@auth_required`
+    would NOT satisfy it: it proves the token maps to a user, not that the
+    user may read this datastack. Data requests still carry the caller's
+    own token.
+    """
+    # Env vars that no longer have an upstream knob to drive. Reported
+    # rather than silently ignored so a deployment still setting one can
+    # see that from `startup_summary`.
+    ignored = [
+        name
+        for name in (
+            "CDV_CAVE_API_VERSIONS_CACHE_TTL_SECONDS",
+            "CDV_CAVE_SERVER_VERSION_CACHE_TTL_SECONDS",
+            "CDV_CAVE_INFO_CACHE_TTL_SECONDS",
+            "CDV_CAVE_MAT_VERSION_METADATA_TTL_SECONDS",
+            # Still enforced upstream at METADATA_TIMEOUT, just not tunable.
+            "CDV_CAVE_METADATA_TIMEOUT_SECONDS",
+            # Renamed: token scoping now covers every datastack-scoped
+            # entry, not just the info payload.
+            "CDV_CAVE_TOKEN_SCOPED_INFO",
+        )
+        if os.environ.get(name) is not None
+    ]
+
+    if not _env_bool("CDV_CAVE_METADATA_CACHE", True):
+        servermeta.disable_server_cache()
+        logger.info("CAVE server-metadata cache disabled by CDV_CAVE_METADATA_CACHE")
+        return {"enabled": False, "ignored_env": ignored}
+
+    applied = {
+        "enabled": True,
+        # Slow-changing: API versions, service versions, info payload,
+        # table + version metadata.
+        "ttl_slow": _env_float("CDV_CAVE_SLOW_CACHE_TTL_SECONDS", 3_600.0),
+        # Fast-changing: the materialization version list and its
+        # per-version metadata listing. Short so a new
+        # materialization becomes visible promptly; a miss is one cheap
+        # call, and `_pin_mat_version` covers the window anyway.
+        "ttl_fast": _env_float("CDV_CAVE_VERSIONS_CACHE_TTL_SECONDS", 300.0),
+        # Keys EVERY datastack-scoped entry by token, not just the info
+        # payload — hence the rename from CDV_CAVE_TOKEN_SCOPED_INFO. Only
+        # needed where tokens in one process have genuinely different
+        # permissions on the same datastack.
+        "token_scoped": _env_bool("CDV_CAVE_TOKEN_SCOPED", False),
+        "maxsize": int(_env_float("CDV_CAVE_METADATA_CACHE_MAXSIZE", 512.0)),
+        # Not ours to set any more; surfaced so the effective bound is
+        # visible in `startup_summary` rather than implicit.
+        "metadata_timeout": servermeta.METADATA_TIMEOUT,
+    }
+    servermeta.enable_server_cache(
+        ttl_slow=applied["ttl_slow"],
+        ttl_fast=applied["ttl_fast"],
+        token_scoped=applied["token_scoped"],
+        maxsize=applied["maxsize"],
+    )
+    if ignored:
+        logger.warning(
+            "cave_metadata_cache_env_ignored", extra={"ignored_env": ignored}
+        )
+    return {**applied, "ignored_env": ignored}
+
+
+def server_metadata_cache_stats() -> dict:
+    """Cache counters for `/stats`.
+
+    Upstream's simplification removed the counter registry, so there are no
+    hit/miss counts to report. Returning an explicit
+    `counters_available: False` rather than a dict of zeros is deliberate:
+    zeros that can never increment look like a stone-cold cache and would
+    quietly mislead whatever is graphing this. The `enabled` flag is still
+    worth reporting — it answers "is caching even on in this pod?", which
+    is the question `/stats` was mainly being read for.
+    """
+    return {
+        "counters_available": False,
+        "enabled": bool(servermeta._settings.get("enabled")),
+    }
+
+
+def refresh_client_caches(server_address: str | None = None) -> int:
+    """Drop cached CAVE metadata so the next client build is cold.
+
+    The escape hatch for stale metadata: when a request fails in a way that
+    suggests the cached description of the deployment is out of date — an
+    unknown table, a rejected version, a 404 from an endpoint that should
+    exist — drop it and retry rather than serving the error until a TTL
+    expires.
+
+    Scope is a **server address**, not a datastack. Upstream dropped
+    per-datastack and per-category invalidation on the grounds that a cold
+    rebuild costs one request per kind of metadata, so narrowing rarely
+    pays. The practical consequence here: a stale-version retry for one
+    datastack cold-starts every datastack served by that deployment. That
+    is acceptable because the retry is rare (only a rejected version
+    triggers it) and each refetch is a single cheap call — but it is
+    coarser than before, so don't call this on a hot path.
+    """
+    removed = servermeta.invalidate_server_cache(server_address=server_address)
+    logger.info(
+        "invalidated %s CAVE metadata entries (server=%s)", removed, server_address
+    )
+    return removed
+
+
+def _pin_mat_version(mat_client, datastack_name: str, version: int) -> None:
+    """Pin the materialization version, refetching the version list once if
+    the cached one turns out to be stale.
+
+    `materialize.version = N` validates N against `get_versions`, which is
+    served from the metadata cache. A version published — or expired —
+    inside the TTL window would otherwise be rejected against a list that is
+    merely out of date, so a rejection is treated as a staleness signal
+    first and only reported as an error if it survives a cold lookup.
+
+    Note the blast radius: upstream no longer invalidates a single category
+    for a single datastack, so this drops the whole process's cached server
+    metadata. Tolerable because the path is rare — it runs only when a
+    version is actually rejected — and every dropped entry costs one cheap
+    refetch. `ttl_fast` (300s here) keeps that rare in the first place.
+    """
+    try:
+        mat_client.version = version
+    except ValueError:
+        servermeta.invalidate_server_cache()
+        logger.info(
+            "mat_version %s rejected against the cached version list for %s; "
+            "dropped cached CAVE metadata and retrying once",
+            version,
+            datastack_name,
+        )
+        mat_client.version = version
+
+
 def _build(
     datastack_name,
     server_address,
@@ -144,18 +386,41 @@ def _build(
     connect_timeout: float | None = None,
     read_timeout: float | None = None,
 ):
-    client = CachedClient(
-        datastack_name=datastack_name,
-        server_address=_ensure_scheme(server_address),
-        auth_token=auth_token,
-    )
-    _apply_session_timeouts(
-        client,
-        DEFAULT_CONNECT_TIMEOUT if connect_timeout is None else float(connect_timeout),
-        DEFAULT_READ_TIMEOUT if read_timeout is None else float(read_timeout),
-    )
-    if materialize_version not in (None, "live", ""):
-        client.materialize.version = int(materialize_version)
+    # Timed here because this is the single construction point every request
+    # path funnels through, and it is not free. Untimed, it was the largest
+    # unattributed block in the service — ~1s of every request landing in
+    # `processing_ms` as if it were in-process compute. The two inner
+    # stages split that cost so it stays attributable: they deliberately do
+    # NOT end in `_query`, so they don't double-count into `cave_ms` on top
+    # of the enclosing `cave_client_init` (see services/timing.py).
+    # `timer` is a no-op outside a request context, so direct-service and
+    # unit-test call paths are unaffected.
+    server_address = _ensure_scheme(server_address)
+    with timer("cave_client_init"):
+        with timer("cave_client_ctor"):
+            client = CAVEclient(
+                datastack_name=datastack_name,
+                server_address=server_address,
+                auth_token=auth_token,
+                # We always pass an explicit server address, so caveclient's
+                # datastack->server lookup file is never consulted on our
+                # behalf. Leaving the write on has a server process
+                # rewriting a shared on-disk map from request threads, and
+                # emitting a WARNING about it, for a cache it never reads.
+                write_server_cache=False,
+            )
+        _apply_session_timeouts(
+            client,
+            DEFAULT_CONNECT_TIMEOUT
+            if connect_timeout is None
+            else float(connect_timeout),
+            DEFAULT_READ_TIMEOUT if read_timeout is None else float(read_timeout),
+        )
+        if materialize_version not in (None, "live", ""):
+            with timer("cave_mat_version_set"):
+                _pin_mat_version(
+                    client.materialize, datastack_name, int(materialize_version)
+                )
     return client
 
 

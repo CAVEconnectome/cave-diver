@@ -60,9 +60,17 @@ export function parseMatVersion(mv: string | null): number | "live" {
 // pass `{ replace: true }` for transient state changes (e.g. rewriting a
 // stale root_id to its current id) so back-button doesn't revisit the broken
 // URL.
+//
+// Optional `{ deletePrefixes }` clears every existing key starting with any
+// of the given prefixes *before* applying `updates`, inside the same updater
+// callback. Needed by whole-family replacements: the table browser's filter
+// commit has to drop every stale `f_*` key and set the new ones atomically,
+// and doing it as two calls hits exactly the read-at-call-time race this
+// helper exists to avoid. Keys named in `updates` are unaffected by the
+// prefix sweep, so an update can re-set a key the sweep would have removed.
 export function useSetUrlParams(): (
   updates: Record<string, string | null>,
-  options?: { replace?: boolean },
+  options?: { replace?: boolean; deletePrefixes?: readonly string[] },
 ) => void {
   const [, setParams] = useSearchParams();
   return useCallback(
@@ -70,6 +78,14 @@ export function useSetUrlParams(): (
       setParams(
         (prev) => {
           const next = new URLSearchParams(prev);
+          const prefixes = options?.deletePrefixes;
+          if (prefixes && prefixes.length > 0) {
+            // Snapshot the keys first: deleting while iterating a live
+            // URLSearchParams skips entries.
+            for (const k of [...next.keys()]) {
+              if (prefixes.some((p) => k.startsWith(p))) next.delete(k);
+            }
+          }
           for (const [k, v] of Object.entries(updates)) {
             if (v === null || v === "") next.delete(k);
             else next.set(k, v);

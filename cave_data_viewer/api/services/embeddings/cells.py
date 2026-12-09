@@ -13,7 +13,7 @@ import math
 from typing import Any
 
 from ..datastack_config import check_live_allowed
-from ..plots import _apply_cell_filters, _parse_cells_param
+from ..cell_filters import apply_cell_filters, parse_cell_filters
 from ..timing import timer
 from ...errors import ApiError
 from .loader import SOURCE_DS_COLUMN
@@ -57,7 +57,7 @@ def compute_cells(
     Raises :class:`ApiError` (422) for the same code strings the inline
     handler raised."""
     try:
-        cell_filters = _parse_cells_param(body.get("cells"))
+        cell_filters = parse_cell_filters(body.get("cells"))
     except ValueError as exc:
         raise ApiError(422, "cells_invalid", str(exc)) from exc
     for f in cell_filters:
@@ -154,7 +154,7 @@ def compute_cells(
         frame = frame.join(seed_df, on="cell_id", how="left")
 
     if cell_filters:
-        frame = _apply_cell_filters(frame, cell_filters)
+        frame = apply_cell_filters(frame, cell_filters)
     if sel_cell_ids is not None:
         frame = frame[frame["cell_id"].astype(int).isin(sel_cell_ids)]
     matched_count = int(len(frame))

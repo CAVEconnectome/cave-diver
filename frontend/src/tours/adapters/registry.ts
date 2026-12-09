@@ -4,18 +4,24 @@
  * to pick the right adapter, instead of branching on `recipe.kind`
  * at the call site.
  *
- * Adding a new kind = (1) extend RecipeKind in api/types.ts, (2) add
- * a Recipe arm there, (3) write an adapter, (4) register it here.
- * Consumers don't change.
+ * Adding a new kind: extend `RecipeKind` and add a `Recipe` arm in
+ * api/types.ts, write an adapter, and register it here. Most consumers
+ * then need no change — but "most" is not "none", and the `tables` kind
+ * showed where: `useApplicableRecipeKinds`'s route map, the hardcoded kind
+ * lists in LandingPage/Sidebar, a per-kind ShareMenu, and the backend's
+ * `ALLOWED_KINDS` / field-limit map / Pydantic union all have to learn the
+ * new value. Grep for an existing kind name before assuming otherwise.
  */
 import type { Recipe, RecipeKind } from "../../api/types";
 import { connectivityAdapter } from "./connectivityAdapter";
 import { explorerAdapter } from "./explorerAdapter";
+import { tablesAdapter } from "./tablesAdapter";
 import type { AnyRecipeKindAdapter, RecipeKindAdapterMap } from "./types";
 
 export const ADAPTERS: RecipeKindAdapterMap = {
   connectivity: connectivityAdapter,
   explorer: explorerAdapter,
+  tables: tablesAdapter,
 };
 
 /** Look up an adapter by kind. Throws when no adapter exists — the
@@ -35,4 +41,4 @@ export function adapterForRecipe(r: Recipe): AnyRecipeKindAdapter {
 /** All kinds the SPA knows about. Useful for filtering server-side
  *  lists against client-known kinds (a newer server might ship a
  *  kind this SPA hasn't been built for). */
-export const ALL_KINDS: ReadonlyArray<RecipeKind> = ["connectivity", "explorer"];
+export const ALL_KINDS: ReadonlyArray<RecipeKind> = ["connectivity", "explorer", "tables"];

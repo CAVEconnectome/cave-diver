@@ -26,7 +26,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
-from ..auth import auth_required
+from ..auth import datastack_view_required
 from ._helpers import (
     bind_request_context,
     make_request_client_factory,
@@ -60,7 +60,7 @@ bp = Blueprint("embeddings", __name__, url_prefix="/datastacks")
 
 
 @bp.route("/<ds>/feature_tables", methods=["GET"])
-@auth_required
+@datastack_view_required
 def list_feature_tables(ds: str):
     """List the feature tables (with their nested embeddings) for one datastack.
 
@@ -94,7 +94,7 @@ def list_feature_tables(ds: str):
     "/<ds>/feature_tables/<feature_table_id>/embeddings/<embedding_id>/scatter",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def scatter(ds: str, feature_table_id: str, embedding_id: str):
     """Universe scatter payload for one embedding view, with optional
     channel bindings. Thin parse + dispatch over
@@ -145,7 +145,7 @@ def scatter(ds: str, feature_table_id: str, embedding_id: str):
     "/<ds>/feature_tables/<feature_table_id>/column/<path:column>",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def column(ds: str, feature_table_id: str, column: str):
     """Universe-aligned values for one column. Thin parse + dispatch
     over :func:`compute_column`.
@@ -196,7 +196,7 @@ def column(ds: str, feature_table_id: str, column: str):
     "/<ds>/feature_tables/<feature_table_id>/cells",
     methods=["POST"],
 )
-@auth_required
+@datastack_view_required
 def cells(ds: str, feature_table_id: str):
     """Row payload for the explorer's cell-list table. Thin parse +
     dispatch over :func:`compute_cells`.
@@ -243,7 +243,7 @@ def cells(ds: str, feature_table_id: str):
     "/<ds>/feature_tables/<feature_table_id>/seed_summary",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def seed_summary(ds: str, feature_table_id: str):
     """Connectivity-seed summary *restricted to this feature table*.
     Thin parse + dispatch over :func:`compute_seed_summary`.
@@ -301,7 +301,7 @@ def seed_summary(ds: str, feature_table_id: str):
     "/<ds>/feature_tables/<feature_table_id>/column/<path:column>/histogram",
     methods=["GET"],
 )
-@auth_required
+@datastack_view_required
 def column_histogram(ds: str, feature_table_id: str, column: str):
     """Tiny histogram summary of one column. Thin parse + dispatch
     over :func:`compute_column_histogram`.
@@ -367,7 +367,7 @@ def column_histogram(ds: str, feature_table_id: str, column: str):
 @bp.route(
     "/<ds>/feature_tables/<feature_table_id>/distance_to_set", methods=["POST"]
 )
-@auth_required
+@datastack_view_required
 def distance_to_set(ds: str, feature_table_id: str):
     """Distance from a seed cell-id set to every universe cell. Thin
     parse + dispatch over :func:`compute_distance_to_set_payload`.
@@ -403,7 +403,7 @@ def distance_to_set(ds: str, feature_table_id: str):
 
 
 @bp.route("/<ds>/feature_tables/<feature_table_id>/resolve_roots", methods=["POST"])
-@auth_required
+@datastack_view_required
 def resolve_roots(ds: str, feature_table_id: str):
     """Batched cell_id → root_id resolve at a specific mat_version.
 
@@ -430,7 +430,7 @@ def resolve_roots(ds: str, feature_table_id: str):
 
 
 @bp.route("/<ds>/feature_tables/<feature_table_id>/find_cells", methods=["POST"])
-@auth_required
+@datastack_view_required
 def find_cells(ds: str, feature_table_id: str):
     """Cross-version root_id → cell_id lookup for the explorer's
     search box. Thin parse + dispatch over :func:`compute_find_cells`.

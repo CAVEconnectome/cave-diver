@@ -143,6 +143,14 @@ export function LandingPage() {
           {datastacks.error instanceof Error ? datastacks.error.message : "unknown"}
         </p>
       )}
+      {datastacks.isSuccess && list.length === 0 && (
+        // The backend lists only datastacks the signed-in user may view,
+        // so empty means "no access", not "nothing deployed".
+        <p className="muted">
+          Your account doesn't have access to any dataset on this server. Ask a dataset
+          administrator to grant you access, then reload.
+        </p>
+      )}
       {list.length > 0 && activeDs && (
         <>
           <nav className="landing-tabs" role="tablist" aria-label="Datastack">
@@ -423,10 +431,27 @@ function RecipeUploadResult({
 }
 
 function summarizeTour(t: Recipe): string {
-  if (t.kind === "connectivity") {
-    return summarizeConnectivity(t as ConnectivityRecipe);
+  switch (t.kind) {
+    case "connectivity":
+      return summarizeConnectivity(t);
+    case "explorer":
+      return summarizeExplorer(t);
+    case "tables":
+      return summarizeTables(t);
   }
-  return summarizeExplorer(t);
+}
+
+function summarizeTables(t: Extract<Recipe, { kind: "tables" }>): string {
+  const parts: string[] = [t.tables.table];
+  const dec = t.tables.decoration_tables ?? [];
+  if (dec.length > 0) {
+    parts.push(`${dec.length} attached`);
+  }
+  const filters = (t.tables.filters ?? []).length
+    + (t.tables.dec_filter ? 1 : 0);
+  if (filters > 0) parts.push(`${filters} filter${filters === 1 ? "" : "s"}`);
+  if ((t.tables.sort ?? []).length > 0) parts.push("sorted");
+  return parts.join(" · ");
 }
 
 function summarizeConnectivity(t: ConnectivityRecipe): string {
@@ -534,7 +559,7 @@ function RecipeCard({ ds, recipe, personal }: { ds: string; recipe: Recipe; pers
     // apply to the new ds.
     const mvToCarry = sameDs ? currentMv : null;
     const params = adapter.buildOpenParams(ds, recipe, mvToCarry);
-    navigate(`${adapter.openRoute}?${params.toString()}`);
+    navigate(`${adapter.openPath(recipe)}?${params.toString()}`);
   };
   const onDownload = () => {
     const yaml = adapter.toYaml(recipe);

@@ -10,7 +10,9 @@ how many root_ids the request touched.
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import pandas as pd
@@ -477,6 +479,14 @@ class DecorationService:
             self.tickets[ticket_id] = ticket
         return ticket_id
 
+    def ticket_datastack(self, ticket_id: str) -> str | None:
+        """The datastack a ticket was minted for, or `None` if this pod
+        holds no such ticket. Lets the poll route authorize against the
+        datastack before any ticket content is read."""
+        with self._tickets_lock:
+            ticket = self.tickets.get(ticket_id)
+        return None if ticket is None else ticket["ds"]
+
     def poll_ticket(self, ticket_id: str) -> dict:
         """Report whether the refreshes this ticket waits on have landed.
 
@@ -552,7 +562,9 @@ class DecorationService:
             meta = _l1_meta(table_cache, decoration_cache_key(ds, mv, tbl))
             if meta is None or meta[1] <= served_at:
                 return _waiting()
-            table_lookups[tbl] = meta[0]
+            # Snapshots are `{root: [record, ...]}`; the poll compares the
+            # same m:1 projection the request served.
+            table_lookups[tbl] = unambiguous_rows(meta[0] or {})
 
         # The digests stored at mint time cover exactly this projection. If
         # the soma entry vanished between mint and poll the projections no
@@ -585,6 +597,41 @@ class DecorationService:
         return {"status": "ready", "deltas": deltas}
 
 
+def mint_table_ticket(
+    *,
+    ds: str,
+    mat_version: int | str | None,
+    served: dict[int, dict],
+    table_served_at: dict[str, float],
+) -> str:
+    """Mint a revalidation ticket for a decoration-table-only request.
+
+    Thin wrapper over :meth:`DecorationService.mint_ticket` for callers with
+    no soma table in play — the table browser, whose merge is namespaced
+    `<table>.<col>` throughout and never contributes the flat
+    `num_soma` / `cell_id` keys.
+
+    `poll_ticket` handles `soma_table=None` (it skips the soma read and the
+    `comparable` check still lines up, because `soma_included` is false on
+    both sides), but this is its first caller, so
+    `tests/test_decoration_tickets.py` covers that branch explicitly.
+    """
+    return get_decoration_service().mint_ticket(
+        ds=ds,
+        mat_version=mat_version,
+        soma_table=None,
+        served=served,
+        soma_included=False,
+        soma_served_at=None,
+        table_served_at=table_served_at,
+        # `time.time()`, not `time.monotonic()` — `poll_ticket` computes the
+        # expiry as `time.time() - minted_at`, so a monotonic stamp (seconds
+        # since boot) makes that difference enormous and the ticket reports
+        # `expired` on its very first poll.
+        minted_at=time.time(),
+    )
+
+
 def init_decoration_service(app) -> DecorationService:
     service = DecorationService(app)
     app.extensions["dcv_decoration"] = service
@@ -612,8 +659,8 @@ def _fetch_decoration_table(
     *,
     stages: dict | None = None,
     timestamp=None,
-) -> dict[int, dict]:
-    """Fetch a generic annotation table whole, return `{root_id: {col: value}}`.
+) -> dict[int, list[dict]]:
+    """Fetch a generic annotation table whole, return `{root_id: [record, ...]}`.
 
     Skips system/positional/reference columns; keeps user-meaningful annotation
     fields (cell_type, status flags, scores, free text, …). Rows whose root id
@@ -639,20 +686,35 @@ def _fetch_decoration_table(
     return _decoration_df_to_lookup(df)
 
 
-def _decoration_df_to_lookup(df) -> dict[int, dict]:
+def _decoration_df_to_lookup(df) -> dict[int, list[dict]]:
     """Shared post-fetch processing for decoration tables: column filtering,
-    drop ambiguous duplicate root rows, build `{root_id: {col: value}}`.
+    then `{root_id: [record, ...]}` preserving EVERY row for a root.
 
-    Factored out so both bulk (`_fetch_decoration_table`) and filtered
-    (`_fetch_decoration_table_filtered`) fetchers share identical
-    output semantics.
+    **Why a list.** A decoration is only interpretable when it is m:1 onto
+    cells — one annotation per root. Real tables are not always that: a
+    table can carry two rows for the same root with different values, and a
+    merge over such a table cannot be read (which value is "the" value?).
+
+    This used to `drop_duplicates(subset=root_col, keep=False)` right here,
+    which discarded *both* rows and cached only the survivors. That made
+    the violation invisible: the affected cells rendered blank, exactly
+    like cells that genuinely have no annotation, and the original rows
+    were gone from the cache so nothing downstream could tell the two
+    apart or explain the gap.
+
+    So the cache now keeps what CAVE returned. Consumers that need the
+    m:1 view call :func:`unambiguous_rows`, which reproduces the old
+    behavior exactly; :func:`ambiguous_roots` names the roots that violate
+    it so the violation can be disclosed instead of silently swallowed.
+
+    Rows with a missing or `0` root are still dropped — that is not
+    ambiguity, it is an unusable key.
 
     Performance note: an earlier version used `df.iterrows()` which costs
     ~100µs per row. At 80K-row scale (cell_type table for minnie65) that
     was ~8s in pure Python. This version does the per-row dict
-    construction via `df.to_dict(orient="index")` (C-level pandas),
-    leaving only a tight inner loop for NA filtering and numpy-scalar
-    coercion. ~10–20× faster on the same input.
+    construction via `df.to_dict(orient="records")` (C-level pandas),
+    leaving only a tight inner loop for NA filtering and grouping.
     """
     if df.empty:
         return {}
@@ -687,24 +749,22 @@ def _decoration_df_to_lookup(df) -> dict[int, dict]:
         if c not in skip_exact and not any(c.endswith(s) for s in skip_suffixes)
     ]
 
-    # Drop ambiguous duplicates and any row whose root_id is missing/0.
-    # Vectorized boolean masking instead of per-row checks.
-    df = df.drop_duplicates(subset=root_col, keep=False)
+    # An unusable key, unlike a duplicated one, carries no information to
+    # preserve. Vectorized boolean masking instead of per-row checks.
     valid_root = df[root_col].notna() & (df[root_col] != 0)
     df = df[valid_root]
     if df.empty:
         return {}
 
-    # `to_dict(orient="index")` is the C-level shortcut: returns
-    # `{root_id: {col: val, col: val, ...}}` in one pass. Numpy scalars
-    # are converted to Python natives by pandas. NaN cells come through
-    # as `nan` floats; pd.NA cells stay as `pd.NA`. We strip those in
-    # the tight loop below.
-    indexed = df.set_index(root_col)[keep_cols].to_dict(orient="index")
+    # `to_dict(orient="records")` is the C-level shortcut. Note it is
+    # `records`, not `index`: an index-oriented dict silently overwrites on
+    # a duplicated key, which is the very thing being preserved here.
+    roots = df[root_col].tolist()
+    records = df[keep_cols].to_dict(orient="records")
 
-    out: dict[int, dict] = {}
+    out: dict[int, list[dict]] = {}
     NA = pd.NA  # local-binding for tight loop
-    for rid, rec in indexed.items():
+    for rid, rec in zip(roots, records):
         cleaned: dict = {}
         for k, v in rec.items():
             # Inline NA check — `_is_missing()` was a function call per
@@ -717,8 +777,29 @@ def _decoration_df_to_lookup(df) -> dict[int, dict]:
                 continue
             cleaned[k] = v
         if cleaned:
-            out[int(rid)] = cleaned
+            out.setdefault(int(rid), []).append(cleaned)
     return out
+
+
+def unambiguous_rows(snapshot: dict[int, list[dict]]) -> dict[int, dict]:
+    """The m:1 view of a snapshot: `{root_id: record}` for roots carrying
+    exactly one row.
+
+    This is what every merge path wants, and it reproduces the historical
+    behavior byte for byte — a root with several rows contributes nothing,
+    because there is no defensible way to pick one. The difference from
+    before is only that the discarded rows still exist, so the omission can
+    be counted and explained rather than looking like absent data.
+    """
+    return {rid: rows[0] for rid, rows in snapshot.items() if len(rows) == 1}
+
+
+def ambiguous_roots(snapshot: dict[int, list[dict]]) -> list[int]:
+    """Roots carrying more than one row — i.e. where the table is not m:1.
+
+    Sorted so callers can report a stable sample.
+    """
+    return sorted(rid for rid, rows in snapshot.items() if len(rows) > 1)
 
 
 def _fetch_decoration_table_filtered(
@@ -729,7 +810,7 @@ def _fetch_decoration_table_filtered(
     *,
     stages: dict | None = None,
     timestamp=None,
-) -> dict[int, dict]:
+) -> dict[int, list[dict]]:
     """Filtered counterpart to `_fetch_decoration_table` — fetch only rows
     whose pt_root_id is in `root_ids`.
 
@@ -1045,6 +1126,235 @@ def _populate_cell_id_caches_from_soma(
 # -- Lookup with SWR semantics --------------------------------------------------
 
 
+@dataclass(frozen=True)
+class TableSnapshot:
+    """One decoration table's snapshot, plus how much to trust it.
+
+    ``status`` is the field that matters and the reason this type exists:
+
+    - ``fresh``       — cache hit inside the soft TTL.
+    - ``stale``       — served from cache, a background refresh was queued.
+    - ``unavailable`` — the snapshot could not be loaded at all (cold fetch
+      exceeded the fan-out deadline). ``rows`` is empty.
+
+    ``lookup_decorations`` cannot express that last case: a failed fetch and
+    an empty table both end up as a skipped ``None``, indistinguishable
+    downstream. For *display* that conflation is harmless — the column
+    renders blank either way. For a **post-merge filter** it is not: filtering
+    `proofreading.status == clean` against a table that failed to load returns
+    "no proofread cells exist", which is wrong rather than partial. Callers
+    are expected to refuse a filter that references an ``unavailable`` table.
+    """
+
+    table: str
+    #: The m:1 view — one record per root. Roots the source table carries
+    #: several rows for are ABSENT here (see `ambiguous_root_count`),
+    #: because there is no defensible way to pick one of them.
+    rows: dict[int, dict[str, Any]]
+    columns: tuple[str, ...]
+    status: Literal["fresh", "stale", "unavailable"]
+    fetched_at: float | None
+    #: Roots the source table is not m:1 over. They merge to blank, and
+    #: without naming them a blank is indistinguishable from "this cell
+    #: genuinely has no annotation" — which is what makes the merged column
+    #: impossible to interpret. Derived from the full cached snapshot,
+    #: which is why the cache keeps every row.
+    #:
+    #: The full set rather than a count, because the number worth showing a
+    #: user is how many rows *they are looking at* are affected, not how
+    #: many the whole table has. `aibs_metamodel_celltypes_v661` has ~1100
+    #: table-wide at v1300; a given 20-row view may have none.
+    ambiguous: frozenset[int] = frozenset()
+
+    @property
+    def ambiguous_root_count(self) -> int:
+        """Table-wide count. Use the per-view intersection for disclosure."""
+        return len(self.ambiguous)
+
+
+def _snapshot_columns(rows: dict[int, dict[str, Any]]) -> tuple[str, ...]:
+    """Union of value keys across a snapshot, in first-seen order.
+
+    Computed once per table here so the merge loop never re-walks the
+    snapshot. ``pt_position`` is excluded: it is smuggled through the soma
+    path for spatial features and is not a user-facing column.
+    """
+    seen: dict[str, None] = {}
+    for record in rows.values():
+        for key in record:
+            if key != "pt_position":
+                seen.setdefault(key, None)
+    return tuple(seen)
+
+
+def _build_snapshot(
+    table: str,
+    raw: dict[int, list[dict]] | None,
+    *,
+    status: Literal["fresh", "stale", "unavailable"],
+    fetched_at: float | None,
+) -> TableSnapshot:
+    """Project a cached snapshot into the m:1 view plus its ambiguity count."""
+    raw = raw or {}
+    rows = unambiguous_rows(raw)
+    return TableSnapshot(
+        table=table,
+        rows=rows,
+        columns=_snapshot_columns(rows),
+        status=status,
+        fetched_at=fetched_at,
+        ambiguous=frozenset(ambiguous_roots(raw)),
+    )
+
+
+def snapshot_decorations(
+    *,
+    client_factory,
+    ds: str,
+    mat_version: int | str | None,
+    tables: Sequence[str],
+) -> dict[str, TableSnapshot]:
+    """Load whole-table decoration snapshots, reporting per-table status.
+
+    Shares the cache with ``lookup_decorations`` — same
+    ``cache_for("table", live)`` instance, same
+    ``decoration_cache_key(ds, mat_version, table)``, so a table warmed by a
+    ``/connectivity`` request is free here (and vice versa), at both L1 and
+    the GCS L2 tier.
+
+    Differs from the two existing readers in the ways the table-rows path
+    needs:
+
+    - vs ``lookup_decorations``: no ticket minting (the caller decides,
+      because a ticket is unsound while a post-merge filter is active), no
+      soma special-casing, no per-root record assembly — and crucially, a
+      per-table ``status`` including ``unavailable``.
+    - vs ``get_decoration_table_snapshot``: parallel rather than serial
+      across tables (16 cold tables would otherwise serialize 16 full-table
+      CAVE pulls with no deadline), and routed through ``load_cold`` so
+      concurrent requests collapse under single-flight and L2 promotion
+      preserves the original ``fetched_at``.
+    """
+    from .cache_accessors import decoration_cache_key
+
+    service = get_decoration_service()
+    live = is_live(mat_version)
+    cache = service.cache_for("table", live)
+
+    out: dict[str, TableSnapshot] = {}
+    cold: list[str] = []
+
+    for table in tables:
+        if not table:
+            continue
+        key = decoration_cache_key(ds, mat_version, table)
+        entry = cache.get_full(key)
+        if entry is None:
+            cold.append(table)
+            continue
+        data, freshness, fetched_at = entry
+        rows = data or {}
+        if freshness == "stale":
+            # Default-arg capture on every referenced name. The loop
+            # variable rebinding otherwise poisons in-flight closures —
+            # the late-binding bug `tests/test_revalidation_closure_binding.py`
+            # exists to catch.
+            def _refresh_snapshot(
+                _service=service,
+                _cf=client_factory,
+                _table=table,
+                _mv=mat_version,
+                _ds=ds,
+            ):
+                _service.refresh_cache(
+                    kind="table",
+                    ds=_ds,
+                    mat_version=_mv,
+                    table=_table,
+                    client=_cf(),
+                )
+
+            service.executor.submit(("table", key), _refresh_snapshot)
+        out[table] = _build_snapshot(
+            table,
+            rows,
+            status="stale" if freshness == "stale" else "fresh",
+            fetched_at=fetched_at,
+        )
+
+    if cold:
+        # Workers can't reach `flask.g`; without these captures their
+        # `decoration_query[*]` timings vanish and live queries fall back to
+        # `now()`, breaking per-request consistency.
+        from .request_context import capture_request_context
+
+        ctx = capture_request_context()
+        pool = _cold_fetch_pool()
+        futures: dict = {}
+        try:
+            for table in cold:
+                futures[
+                    pool.submit(
+                        service.load_cold,
+                        kind="table",
+                        ds=ds,
+                        mat_version=mat_version,
+                        table=table,
+                        client=client_factory(),
+                        timestamp=ctx.timestamp,
+                        stages=ctx.stages,
+                    )
+                ] = table
+            # One shared deadline across the fan-out: the jobs run
+            # concurrently, so a per-future timeout would let N tables stack
+            # N x the budget.
+            deadline = time.monotonic() + _COLD_FETCH_TIMEOUT_SECONDS
+            for fut, table in futures.items():
+                try:
+                    rows = fut.result(timeout=max(0.0, deadline - time.monotonic())) or {}
+                except FutureTimeoutError:
+                    # Reuses the existing event name so current dashboards
+                    # catch it. Reported as `unavailable` rather than empty,
+                    # which is the whole point of this function.
+                    logger.warning(
+                        "decoration_cold_fetch_timeout",
+                        extra={
+                            "datastack": ds,
+                            "mat_version": mat_version,
+                            "kind": "table",
+                            "table": table,
+                            "timeout_s": _COLD_FETCH_TIMEOUT_SECONDS,
+                        },
+                    )
+                    out[table] = TableSnapshot(
+                        table=table, rows={}, columns=(),
+                        status="unavailable", fetched_at=None,
+                    )
+                    continue
+                # Any other exception propagates: a transport failure should
+                # be classified by the endpoint's `raise_upstream_or_502`,
+                # not silently degraded to an empty column.
+                #
+                # Read `fetched_at` back from the cache `load_cold` just
+                # populated rather than stamping `now()`: an L2 promotion
+                # preserves the original CAVE query time, and freshness has
+                # to reflect that, not the GCS read time.
+                written = cache.get_full(decoration_cache_key(ds, mat_version, table))
+                out[table] = _build_snapshot(
+                    table,
+                    rows,
+                    status="fresh",
+                    fetched_at=written[2] if written is not None else None,
+                )
+        finally:
+            # Shared pool — never shut down from a request. Cancel only what
+            # has not started; a running job finishes and warms the cache.
+            for fut in futures:
+                fut.cancel()
+
+    return out
+
+
 def lookup_decorations(
     *,
     client_factory,  # () -> CAVEclient (captures auth + datastack + mv)
@@ -1161,7 +1471,7 @@ def lookup_decorations(
             table_lookups[tbl] = None  # populated by the cold-fetch loop below
         else:
             data, freshness, table_snapshot_times[tbl] = entry
-            table_lookups[tbl] = data
+            table_lookups[tbl] = unambiguous_rows(data or {})
             if freshness == "stale":
                 has_stale = True
                 table_served_at[tbl] = table_snapshot_times[tbl]
@@ -1258,7 +1568,7 @@ def lookup_decorations(
                 if kind == "num_soma":
                     soma_lookup = result
                 else:
-                    table_lookups[table] = result
+                    table_lookups[table] = unambiguous_rows(result or {})
         finally:
             # Shared pool — never shut down from a request. Cancel only
             # what has not started; a running job is left to finish and
@@ -1323,14 +1633,19 @@ def lookup_decorations(
                     partner_ids=root_ids,
                     target_time=ctx.timestamp,
                     client=client_for_delta,
+                    # `_apply_live_delta` overlays fetcher output onto an
+                    # m:1 snapshot, so the fetcher's list-valued result is
+                    # projected the same way.
                     fetcher=lambda root_ids, *, timestamp, stages, _tbl=tbl: (
-                        _fetch_decoration_table_filtered(
-                            client_for_delta,
-                            _tbl,
-                            mat_version,
-                            root_ids,
-                            stages=stages,
-                            timestamp=timestamp,
+                        unambiguous_rows(
+                            _fetch_decoration_table_filtered(
+                                client_for_delta,
+                                _tbl,
+                                mat_version,
+                                root_ids,
+                                stages=stages,
+                                timestamp=timestamp,
+                            )
                         )
                     ),
                     request_stages=ctx.stages,

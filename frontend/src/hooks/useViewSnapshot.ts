@@ -29,6 +29,17 @@ export function pathFamily(pathname: string): ViewFamily | null {
   return null;
 }
 
+/** The table name from a `/tables/<name>` pathname, or null.
+ *
+ *  Lives here beside `pathFamily` because both answer "what does this
+ *  pathname mean". Needed by consumers rendered *outside* the
+ *  `/tables/:name` route — the global Sidebar's share menu can't use
+ *  `useParams`. */
+export function tableNameFromPath(pathname: string): string | null {
+  const m = /^\/tables\/([^/]+)/.exec(pathname);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 const VIEW_SNAPSHOT_PREFIX = "cdv:v1:view:";
 
 // One-shot forward-migration of the known view families from the

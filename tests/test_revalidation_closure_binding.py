@@ -65,7 +65,10 @@ def test_default_arg_capture_isolates_each_closure():
     assert [c() for c in closures] == [1, 2, 3]
 
 
-_REVALIDATION_CLOSURES = ("_refresh_soma", "_refresh_table")
+# `_refresh_soma` / `_refresh_table` live in `lookup_decorations`;
+# `_refresh_snapshot` in `snapshot_decorations` (the table-browser reader).
+# All three sit inside loops over tables, so all three must value-capture.
+_REVALIDATION_CLOSURES = ("_refresh_soma", "_refresh_table", "_refresh_snapshot")
 
 # The names each closure captures *today*. This is a floor, not the
 # assertion: `test_decoration_revalidation_closures_capture_everything`
@@ -77,6 +80,7 @@ _REVALIDATION_CLOSURES = ("_refresh_soma", "_refresh_table")
 _EXPECTED_CAPTURES: dict[str, frozenset[str]] = {
     "_refresh_soma": frozenset({"_service", "_cf", "_table", "_mv", "_col", "_ds"}),
     "_refresh_table": frozenset({"_service", "_cf", "_table", "_mv", "_ds"}),
+    "_refresh_snapshot": frozenset({"_service", "_cf", "_table", "_mv", "_ds"}),
 }
 
 

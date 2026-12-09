@@ -12,6 +12,7 @@ import type {
   ConnectivityBundle,
   DatastackInfo,
   DatastacksListResponse,
+  DecorationRevalidatable,
   LinkResponse,
   PlotResponse,
   PlotSpecCatalogResponse,
@@ -222,12 +223,57 @@ export interface TableRowsArgs {
   isView?: boolean;
   // Reserved column-filters: anything else here is forwarded as ?col=val.
   filters?: Record<string, string>;
+  /** Annotation tables to merge onto these rows as `<table>.<col>`
+   *  columns. Order-preserving; drives the grouped header's order. */
+  attachTables?: string[];
+  /** Base-table root_id column to join the attached tables on. Only needed
+   *  when the table has several (a synapse table has both `pre_` and
+   *  `post_`); otherwise the server auto-picks. */
+  joinColumn?: string | null;
+  /** Merged-column predicates in the `<table>.<col>:<op>:<val>[,...]`
+   *  clause grammar, applied server-side *after* the merge. Distinct from
+   *  `filters`, which are base-table columns pushed to CAVE before the row
+   *  cap — see the pill wording in `tableRowsUrl.completenessFor`. */
+  decFilter?: string | null;
+}
+
+/**
+ * Merge decoration deltas into a table-rows response.
+ *
+ * Keys on `decorations.join_column` rather than a hardcoded `root_id`: the
+ * base table decides what the join key is, and on a synapse-shaped table
+ * many rows share one root, so every matching row must receive the delta.
+ */
+function mergeTableRowDeltas(
+  prev: TableRowsResponse,
+  deltas: DecorationDeltas,
+): TableRowsResponse {
+  const keyColumn = prev.decorations?.join_column;
+  if (!keyColumn) return prev;
+  return {
+    ...prev,
+    rows: mergeRowDeltas(prev.rows, deltas, keyColumn) ?? prev.rows,
+    decoration_revalidation: null, // ticket consumed; don't re-poll
+    decoration_status: "fresh",
+  };
 }
 
 export function useTableRows(args: TableRowsArgs | null) {
-  return useQuery<TableRowsResponse>({
+  const attach = args?.attachTables ?? [];
+  const queryKey: QueryKey = args
+    ? [
+        "table_rows", args.ds, args.table, args.matVersion, args.limit,
+        args.offset, args.isView, args.filters,
+        attach.join(","), args.joinColumn ?? null, args.decFilter ?? null,
+      ]
+    : ["table_rows", "disabled"];
+  const query = useQuery<TableRowsResponse>({
     queryKey: args
-      ? ["table_rows", args.ds, args.table, args.matVersion, args.limit, args.offset, args.isView, args.filters]
+      ? [
+          "table_rows", args.ds, args.table, args.matVersion, args.limit,
+          args.offset, args.isView, args.filters,
+          attach.join(","), args.joinColumn ?? null,
+        ]
       : ["table_rows", "disabled"],
     queryFn: () =>
       apiFetch<TableRowsResponse>(
@@ -238,6 +284,9 @@ export function useTableRows(args: TableRowsArgs | null) {
             limit: args!.limit ?? 1000,
             offset: args!.offset ?? 0,
             is_view: args!.isView === undefined ? undefined : args!.isView ? "true" : "false",
+            dec: attach.length > 0 ? attach.join(",") : undefined,
+            dec_join_column: attach.length > 0 ? args!.joinColumn ?? undefined : undefined,
+            dec_filter: attach.length > 0 ? args!.decFilter ?? undefined : undefined,
             ...(args!.filters ?? {}),
           },
         },
@@ -245,6 +294,12 @@ export function useTableRows(args: TableRowsArgs | null) {
     enabled: !!args && !!args.table,
     staleTime: 5 * 60 * 1000,
   });
+
+  // Same poller the connectivity bundle uses — the stale-without-invalidating
+  // contract and the attempt cap are subtle enough that a second copy would
+  // drift.
+  useDecorationRevalidationPoll(query.data, queryKey, mergeTableRowDeltas);
+  return query;
 }
 
 export interface ConnectivityArgs {
@@ -279,18 +334,20 @@ export function useConnectivity(args: ConnectivityArgs | null) {
     staleTime: 5 * 60 * 1000, // matches server query_cache TTL roughly
   });
 
-  useDecorationRevalidationPoll(query.data, queryKey);
+  useDecorationRevalidationPoll(query.data, queryKey, mergeConnectivityDeltas);
   return query;
 }
+
+/** One refreshed record per root_id. Keys are the decoration columns the
+ *  server recomputed: the statically-known `num_soma` / `cell_id`, plus
+ *  dynamic `<table>.<col>` keys — same open shape decoration columns have
+ *  everywhere else in the SPA, so the merge spreads them untyped. */
+export type DecorationDeltas = Record<string, Record<string, unknown>>;
 
 interface DecorationPollResponse {
   status: "ready" | "in_flight" | "expired" | "unknown";
   retry_after?: number;
-  // Delta values are partial partner records. `num_soma`/`cell_id` are the
-  // statically-known keys; values also carry dynamic `<table>.<col>`
-  // decoration keys, which flow through the spread merge in
-  // `mergeDecorationDeltas` untyped (as decoration columns are elsewhere).
-  deltas?: Record<string, { num_soma?: number; cell_id?: string | null }>;
+  deltas?: DecorationDeltas;
 }
 
 /** Backoff schedule, in seconds, for the decoration-revalidation poll. Its
@@ -315,13 +372,19 @@ const POLL_BACKOFF_SECONDS = [2, 3, 5, 8, 10, 10, 10, 10, 10, 10];
  * fetch refreshes it. Self-healing either way: a failed poll falls through
  * silently.
  */
-function useDecorationRevalidationPoll(
-  bundle: ConnectivityBundle | undefined,
+function useDecorationRevalidationPoll<T extends DecorationRevalidatable>(
+  payload: T | undefined,
   queryKey: QueryKey,
+  applyDeltas: (prev: T, deltas: DecorationDeltas) => T,
 ): void {
   const qc = useQueryClient();
-  const ticketId = bundle?.decoration_revalidation?.ticket_id ?? null;
-  const pollUrl = bundle?.decoration_revalidation?.poll_url ?? null;
+  const ticketId = payload?.decoration_revalidation?.ticket_id ?? null;
+  const pollUrl = payload?.decoration_revalidation?.poll_url ?? null;
+
+  // Same rationale as `queryKeyRef` below: the caller passes a fresh
+  // closure every render, and the effect must not restart because of it.
+  const applyRef = useRef(applyDeltas);
+  applyRef.current = applyDeltas;
 
   // `queryKey` is rebuilt as a fresh array on every render of the calling
   // hook, so depending on it directly would tear down + reschedule the
@@ -341,7 +404,7 @@ function useDecorationRevalidationPoll(
     // and flag the bundle so the UI can show a "may be stale" hint. No
     // invalidation — see the comment on this hook.
     const giveUp = () => {
-      qc.setQueryData<ConnectivityBundle>(queryKeyRef.current, (prev) =>
+      qc.setQueryData<T>(queryKeyRef.current, (prev) =>
         prev
           ? { ...prev, decoration_revalidation: null, decoration_status: "stale" }
           : prev,
@@ -356,8 +419,8 @@ function useDecorationRevalidationPoll(
           if (cancelled) return;
           const queryKey = queryKeyRef.current;
           if (resp.status === "ready" && resp.deltas) {
-            qc.setQueryData<ConnectivityBundle>(queryKey, (prev) =>
-              prev ? mergeDecorationDeltas(prev, resp.deltas!) : prev,
+            qc.setQueryData<T>(queryKey, (prev) =>
+              prev ? applyRef.current(prev, resp.deltas!) : prev,
             );
           } else if (resp.status === "in_flight") {
             // `retry_after` is a server-side floor; the local schedule
@@ -388,21 +451,48 @@ function useDecorationRevalidationPoll(
   }, [ticketId, pollUrl, qc]);
 }
 
-function mergeDecorationDeltas(
+/**
+ * Apply per-key decoration deltas to a row list.
+ *
+ * Keyed on `keyColumn` rather than positionally, and applied to **every**
+ * row whose key matches: a table-browser slice of a synapse table has many
+ * rows per root_id, so index assignment would update only the first. Rows
+ * with a null/empty key are left alone — never key a lookup on
+ * `String(null)`.
+ *
+ * Rows without a delta are returned by identity so React/TanStack can skip
+ * re-rendering them.
+ */
+export function mergeRowDeltas<R extends Record<string, unknown>>(
+  rows: R[] | undefined,
+  deltas: DecorationDeltas,
+  keyColumn: string,
+): R[] | undefined {
+  if (!rows) return rows;
+  return rows.map((row) => {
+    const raw = row[keyColumn];
+    if (raw === null || raw === undefined || raw === "") return row;
+    const delta = deltas[String(raw)];
+    return delta ? { ...row, ...delta } : row;
+  });
+}
+
+function mergeConnectivityDeltas(
   bundle: ConnectivityBundle,
-  deltas: Record<string, { num_soma?: number; cell_id?: string | null }>,
+  deltas: DecorationDeltas,
 ): ConnectivityBundle {
-  const apply = (rows: ConnectivityBundle["partners_in"]) => {
-    if (!rows) return rows;
-    return rows.map((r) => {
-      const d = deltas[r.root_id];
-      return d ? { ...r, ...d } : r;
-    });
-  };
+  // `root_record` is the focal cell, and the backend appends the queried
+  // root to the decoration id set (see services/neuron.py) so its deltas
+  // arrive in the same ticket. Merging only the partner lists left the
+  // "Cell" tab showing stale decorations after a successful refresh.
+  const rootRecord = bundle.root_record
+    ? mergeRowDeltas([bundle.root_record], deltas, "root_id")![0]
+    : bundle.root_record;
   return {
     ...bundle,
-    partners_in: apply(bundle.partners_in),
-    partners_out: apply(bundle.partners_out),
+    partners_in: mergeRowDeltas(bundle.partners_in, deltas, "root_id"),
+    partners_out: mergeRowDeltas(bundle.partners_out, deltas, "root_id"),
+    root_record: rootRecord,
     decoration_revalidation: null, // ticket consumed; clear so we don't re-poll
     decoration_status: "fresh" as const,
   };

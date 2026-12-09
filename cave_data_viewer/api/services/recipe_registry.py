@@ -57,7 +57,7 @@ _TITLE_MAX = 200
 _SUMMARY_MAX = 500
 _FULL_TEXT_MAX = 5000
 
-_VALID_KINDS = frozenset({"connectivity", "explorer"})
+_VALID_KINDS = frozenset({"connectivity", "explorer", "tables"})
 
 
 class RecipeRegistry:
@@ -452,5 +452,13 @@ class RecipeRegistry:
                 return (
                     "explorer.selection: required non-empty list for explorer examples"
                 )
+        elif kind == "tables":
+            # Explicit arm, not an omission. `kind: tables` is a valid
+            # *recipe* kind but not (yet) a valid *example* kind: examples
+            # are curated, LTS-pinned entry points and no table-browser
+            # example has been designed. Without this branch the generic
+            # kind check above would pass and the connectivity-shaped
+            # `pinned.root` handling would silently not apply.
+            return "kind: tables is not supported for examples"
 
         return None

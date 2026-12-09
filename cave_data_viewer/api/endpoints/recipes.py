@@ -7,7 +7,7 @@ the standard `ApiError` machinery — uniform across the API.
 Auth model:
 - `/me/recipes/config` is unauth so the SPA can probe it before any
   cookie exists. It only reports availability; no per-user data leaks.
-- All other routes require `@auth_required` AND a real (non-anonymous)
+- All other routes require `@datastack_view_required` AND a real (non-anonymous)
   user id. Anonymous (`auth_user.id == 0`) is rejected with 401.
 
 Body bounds (defense against DoS / quota abuse, not schema validation —
@@ -23,7 +23,7 @@ from flask import Blueprint, Response, current_app, jsonify, request
 
 import yaml
 
-from ..auth import auth_required, current_user_id, is_dev_bypass
+from ..auth import current_user_id, datastack_view_required, is_dev_bypass
 from ..errors import ApiError
 from ..services import recipes as recipes_svc
 from ..services.blob_store import BlobStoreError
@@ -101,7 +101,7 @@ def config():
 
 
 @bp.route("/<ds>", methods=["GET"])
-@auth_required
+@datastack_view_required
 def list_for_ds(ds: str):
     """Return all of the calling user's recipes for `ds` as a YAML
     document with a top-level `recipes:` list (mirrors operator-config
@@ -128,7 +128,7 @@ def list_for_ds(ds: str):
 
 
 @bp.route("/<ds>/<recipe_id>", methods=["PUT"])
-@auth_required
+@datastack_view_required
 def put(ds: str, recipe_id: str):
     """Upsert a single recipe. Body is a YAML mapping with the recipe
     fields. The URL-path id wins over any `id` field in the body."""
@@ -182,7 +182,7 @@ def put(ds: str, recipe_id: str):
 
 
 @bp.route("/<ds>/<recipe_id>", methods=["DELETE"])
-@auth_required
+@datastack_view_required
 def delete(ds: str, recipe_id: str):
     """Idempotent — deleting a missing recipe returns 200, not 404."""
     _check_datastack(ds)

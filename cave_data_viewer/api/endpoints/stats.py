@@ -130,6 +130,8 @@ def stats():
         service_stats = _safe_stats(decoration) or {}
         tickets = service_stats.get("tickets", 0)
 
+    from ..cave import server_metadata_cache_stats
+
     payload = {
         "version": __version__,
         "uptime_s": (
@@ -141,6 +143,11 @@ def stats():
         "revalidators": revalidators,
         "l2_writer": _safe_stats(extensions.get("dcv_l2_writer")),
         "tickets": tickets,
+        # caveclient's own server-metadata registry. Reported as its own key
+        # rather than under `caches`: it has its own counter names, and
+        # padding them into the nine-counter cache shape would mean inventing
+        # zeros for tiers it does not have.
+        "cave_metadata_cache": server_metadata_cache_stats(),
     }
     cold_fetch = _pool_stats(extensions.get("dcv_cold_fetch_pool"))
     if cold_fetch is not None:

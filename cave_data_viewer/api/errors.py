@@ -46,16 +46,20 @@ def register_error_handlers(app: Flask) -> None:
         # likely to screenshot.
         details = dict(err.details)
         details.setdefault("request_id", _request_id())
-        if err.status >= 500:
-            # 5xx from an explicit raise still deserves a log line — the
-            # unhandled-exception handler below never sees these.
-            logger.error(
-                "api_error code=%s status=%s message=%s",
-                err.code,
-                err.status,
-                err.message,
-                extra={"error_code": err.code, "status": err.status},
-            )
+        # 5xx from an explicit raise still deserves a log line — the
+        # unhandled-exception handler below never sees these. 4xx is logged
+        # too, at WARNING: a 422 that a user hits repeatedly (a filter
+        # predicate referencing an unloaded column, say) is otherwise
+        # completely invisible server-side, leaving only an opaque status
+        # code in the access log with no way to recover the reason.
+        logger.log(
+            logging.ERROR if err.status >= 500 else logging.WARNING,
+            "api_error code=%s status=%s message=%s",
+            err.code,
+            err.status,
+            err.message,
+            extra={"error_code": err.code, "status": err.status},
+        )
         body = ApiErrorBody(code=err.code, message=err.message,
                             hint=err.hint, details=details)
         return jsonify(body.model_dump()), err.status

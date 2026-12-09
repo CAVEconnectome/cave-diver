@@ -453,7 +453,7 @@ class TourBase(BaseModel):
     plots: list[TourPlot] = Field(default_factory=list)
     # Raw `?cells=` URL value. Shape: `<table>.<col>:<op>:<val>[,...]`.
     # Plumbed through verbatim so the existing CellFilter parser is the
-    # single source of truth for syntax — see services/plots.py::_parse_cells_param.
+    # single source of truth for syntax — see services/cell_filters.py::parse_cell_filters.
     cells: str | None = None
     # Pass-throughs to the existing URL state from feature D.
     hide: list[str] = Field(default_factory=list)
@@ -561,13 +561,62 @@ class ExplorerRecipe(BaseModel):
     explorer: ExplorerState = Field(default_factory=ExplorerState)
 
 
+class TablesState(BaseModel):
+    """`/tables/:name` view state captured for save/restore.
+
+    Mirrors the frontend `TablesState` in `api/types.ts`, whose
+    `TABLES_FIELDS` descriptor table is the source of truth for the
+    URL mapping.
+
+    `table` is required and is a **path segment**, not a query param —
+    a tables recipe without a table has nothing to open, so Pydantic
+    rejects it here rather than letting the SPA discover it at apply
+    time.
+
+    `filters` holds raw URL grammar entries (`<col>=<value>`,
+    `<col>__gte=<value>`) for base-table columns, mirroring
+    `ConnectivityRecipe.cells` being a raw URL value. `dec_filter` is the
+    merged-column predicate string in the shared
+    `<table>.<col>:<op>:<val>` clause grammar.
+
+    There is deliberately no join column: attach is only offered on tables
+    whose rows describe a single cell, which have exactly one segment
+    column, so there is never a choice to record. (`dec_join_column`
+    survives on the API for scripted callers combining `select_columns`
+    with `dec`.)"""
+
+    table: str
+    decoration_tables: list[str] = Field(default_factory=list)
+    dec_filter: str | None = None
+    filters: list[str] = Field(default_factory=list)
+    sort: list[str] = Field(default_factory=list)
+    coll: list[str] = Field(default_factory=list)
+    limit: int | None = None
+
+
+class TablesRecipe(BaseModel):
+    """Table-browser-shaped recipe. "Apply" navigates to
+    `/tables/<table>` and restores the attached decoration tables, the
+    join column, both filter families, sort and collapsed groups.
+
+    Like ExplorerRecipe, doesn't inherit from TourBase — it has its own
+    field set with no plots/cells, and mirrors the common metadata
+    fields explicitly."""
+
+    id: str
+    title: str
+    description: str | None = None
+    kind: Literal["tables"] = "tables"
+    tables: TablesState
+
+
 # Discriminated union. Pydantic picks the arm by the value of `kind`;
 # anything missing/unknown raises a validation error at model_validate
 # time — which is exactly the "hard cutover on missing kind" behavior
 # the design calls for. Built-in-recipe entries in datastack YAMLs and
 # personal recipes loaded via services/recipes.py both flow through this.
 Recipe = Annotated[
-    Union[ConnectivityRecipe, ExplorerRecipe],
+    Union[ConnectivityRecipe, ExplorerRecipe, TablesRecipe],
     Field(discriminator="kind"),
 ]
 

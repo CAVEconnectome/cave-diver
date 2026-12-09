@@ -68,7 +68,15 @@ export class ApiCallError extends Error {
  *              path costs one boolean check.
  */
 export type ApiEvent =
-  | { kind: "auth"; status: number; message: string | null; requestId?: string }
+  | {
+      kind: "auth";
+      status: number;
+      message: string | null;
+      requestId?: string;
+      /** Set on a 403 `missing_tos`: the auth server's accept form for
+       *  the terms of service standing between the user and the dataset. */
+      tosUrl?: string;
+    }
   | { kind: "upstream"; service: string; message: string | null; requestId?: string }
   | { kind: "ok" };
 
@@ -100,7 +108,7 @@ let upstreamOutstanding = false;
 export function notifyApiEvent(event: ApiEvent): void {
   const key =
     event.kind === "auth"
-      ? `auth:${event.status}`
+      ? `auth:${event.status}:${event.tosUrl ? "tos" : ""}`
       : event.kind === "upstream"
         ? `upstream:${event.service}`
         : "ok";
@@ -181,11 +189,16 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     }
     const requestId = readRequestId(body, resp);
     if (resp.status === 401 || resp.status === 403) {
+      const tosUrl =
+        body?.code === "missing_tos" && typeof body.details?.tos_form_url === "string"
+          ? body.details.tos_form_url
+          : undefined;
       notifyApiEvent({
         kind: "auth",
         status: resp.status,
         message: body?.message ?? null,
         requestId,
+        tosUrl,
       });
     } else if (body?.code === "upstream_unavailable") {
       const service =

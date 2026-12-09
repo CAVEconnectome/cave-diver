@@ -47,7 +47,12 @@ def get_decoration_table_snapshot(
     mat_version: int | str | None,
     table: str,
 ) -> dict[int, dict[str, Any]]:
-    """Return the ``{root_id: row_dict}`` snapshot for a decoration table.
+    """Return the ``{root_id: row_dict}`` m:1 view of a decoration table.
+
+    The cache holds every row CAVE returned (``{root_id: [record, ...]}``)
+    so a table that is not m:1 onto cells can be *detected*; this accessor
+    returns the projection callers can actually interpret — roots with a
+    single row. Roots with several are omitted, exactly as before.
 
     Cache-first: if the existing decoration service holds the snapshot,
     return it directly (free). On a cold miss, fetch the table from CAVE
@@ -61,7 +66,11 @@ def get_decoration_table_snapshot(
     """
     # Local imports keep this module from picking up the decoration
     # service's full transitive surface at import time.
-    from ..decoration import _fetch_decoration_table, get_decoration_service
+    from ..decoration import (
+        _fetch_decoration_table,
+        get_decoration_service,
+        unambiguous_rows,
+    )
 
     service = get_decoration_service()
     live = is_live(mat_version)
@@ -71,11 +80,11 @@ def get_decoration_table_snapshot(
     entry = cache.get(key)
     if entry is not None:
         value, _freshness = entry
-        return value or {}
+        return unambiguous_rows(value or {})
 
     snapshot = _fetch_decoration_table(client_factory(), table, mat_version)
     cache.set(key, snapshot)
-    return snapshot or {}
+    return unambiguous_rows(snapshot or {})
 
 
 def join_decoration_column(

@@ -49,7 +49,7 @@ export function ExampleCard({ ds, example }: { ds: string; example: Example }) {
         if (full.pinned.root) {
           params.set("root", full.pinned.root);
         }
-        navigate(`${adapter.openRoute}?${params.toString()}`);
+        navigate(`${adapter.openPath(recipe)}?${params.toString()}`);
       } else {
         const adapter = adapterFor("explorer");
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -62,7 +62,7 @@ export function ExampleCard({ ds, example }: { ds: string; example: Example }) {
         };
         const params = adapter.buildOpenParams(ds, recipe, mv);
         writePendingApplyExtras(ds, "explorer", { selection: full.explorer.selection ?? [] });
-        navigate(`${adapter.openRoute}?${params.toString()}`);
+        navigate(`${adapter.openPath(recipe)}?${params.toString()}`);
       }
     } catch (e) {
       setError((e as Error).message);

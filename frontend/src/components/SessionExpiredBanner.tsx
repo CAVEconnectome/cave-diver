@@ -13,6 +13,9 @@ import { subscribeApiEvents } from "../api/client";
  *   403 — authenticated, but not permitted on this dataset. A reload
  *         changes nothing, so there is no button: the user has to pick a
  *         different datastack or get access granted.
+ *   403 `missing_tos` — permitted once the dataset's terms of service are
+ *         accepted. The backend supplies the auth server's accept form;
+ *         we link to it with a redirect back to the current view.
  *
  * Mounted once, in `App`. There is deliberately no retry and no automatic
  * reload — an auto-reload on 401 races the login redirect into a loop.
@@ -23,6 +26,7 @@ export function SessionExpiredBanner() {
   // one. Shown so a user reporting "it says my session expired" can quote
   // an id that finds the exact log line.
   const [requestId, setRequestId] = useState<string | undefined>(undefined);
+  const [tosUrl, setTosUrl] = useState<string | undefined>(undefined);
 
   useEffect(
     () =>
@@ -30,6 +34,9 @@ export function SessionExpiredBanner() {
         if (event.kind === "auth") {
           setStatus(event.status);
           setRequestId(event.requestId);
+          // A pending terms-of-service is the more actionable message: a
+          // plain 403 arriving alongside it must not hide the accept link.
+          setTosUrl((prev) => event.tosUrl ?? (event.status === 403 ? prev : undefined));
         }
       }),
     [],
@@ -41,11 +48,21 @@ export function SessionExpiredBanner() {
   return (
     <div className="global-banner auth" role="alert">
       <span className="global-banner-text">
-        {forbidden
-          ? "You don't have access to this dataset."
-          : "Your session has expired. Sign in again."}
+        {tosUrl
+          ? "This dataset requires accepting its terms of service."
+          : forbidden
+            ? "You don't have access to this dataset."
+            : "Your session has expired. Sign in again."}
       </span>
       {requestId && <span className="global-banner-request-id">Error id: {requestId}</span>}
+      {tosUrl && (
+        <a
+          className="global-banner-action"
+          href={`${tosUrl}?redirect=${encodeURIComponent(window.location.href)}`}
+        >
+          Review terms
+        </a>
+      )}
       {!forbidden && (
         <button
           type="button"

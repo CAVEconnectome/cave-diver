@@ -1,6 +1,6 @@
 from flask import Blueprint, current_app, jsonify, request
 
-from ..auth import auth_required
+from ..auth import datastack_view_required
 from ..errors import ApiError
 from ._helpers import (
     bind_request_context,
@@ -22,7 +22,7 @@ bp = Blueprint("links", __name__, url_prefix="/datastacks")
 
 
 @bp.route("/<ds>/links", methods=["POST"])
-@auth_required
+@datastack_view_required
 def make_link(ds: str):
     body = request.get_json(silent=True) or {}
     template_name = body.get("template")
@@ -92,7 +92,7 @@ _SEGMENTS_LINK_MAX_IDS = 10000
 
 
 @bp.route("/<ds>/links/segments", methods=["POST"])
-@auth_required
+@datastack_view_required
 def make_segments_link(ds: str):
     """Open Neuroglancer with a flat list of segments pinned.
 

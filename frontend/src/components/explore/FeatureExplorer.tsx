@@ -12,25 +12,10 @@ import {
   useSetUrlParams,
   useUrlParam,
 } from "../../hooks/useUrlState";
-import { randomSubsample, useNglLink } from "../../hooks/useNglLink";
+import { useNglLink } from "../../hooks/useNglLink";
+import { NGL_LOADED_CAP, NGL_VISIBLE_CAP, capForNgl } from "../nglScope";
 import type { PartnerRecord } from "../../api/types";
 
-/** Hard cap on the cells handed to /links/segments at once. The server
- *  allows up to 1000; the explorer caps lower (500) because Neuroglancer
- *  itself starts feeling sluggish past a few hundred segments and the
- *  user rarely needs more for a "look at this group" workflow. Sets
- *  above the cap get randomly sub-sampled — `Open in NGL` on a 50k
- *  filter result is meaningful as a sample, not as a full enumeration. */
-/** Cells visible (rendered) by default when the user opens a large set
- *  in Neuroglancer. The rest of the set still loads into the
- *  segmentation layer's state — they're toggleable inside NG without
- *  re-fetching — but the viewer doesn't try to render geometry for
- *  thousands of cells on arrival. */
-const NGL_VISIBLE_CAP = 20;
-/** Total cells loaded into the NG state. Matches the backend cap on
- *  `_SEGMENTS_LINK_MAX_IDS`; anything past this gets uniformly
- *  subsampled before the request leaves the SPA. */
-const NGL_LOADED_CAP = 10000;
 
 interface ClearPillProps {
   label: string;
@@ -832,16 +817,10 @@ export function FeatureExplorer() {
     if (matVersion === "live" || !ds) return;
     const roots = resolveRoots(cellIds);
     if (roots.length === 0) return;
-    // Two-stage cap: load up to NGL_LOADED_CAP into the NG state, of
-    // which NGL_VISIBLE_CAP render on arrival. The user gets all the
-    // ids in one click (toggle the rest inside NG) without the viewer
-    // choking on geometry. When the visible cap covers the loaded set,
-    // omit visibleRootIds so everything renders by default.
-    const loaded = randomSubsample(roots, NGL_LOADED_CAP);
-    const visible =
-      loaded.length > NGL_VISIBLE_CAP
-        ? randomSubsample(loaded, NGL_VISIBLE_CAP)
-        : undefined;
+    // Two-stage cap — see `components/nglScope.ts`. The user gets all
+    // the ids in one click (toggle the rest inside NG) without the
+    // viewer choking on geometry.
+    const { loaded, visible } = capForNgl(roots);
     await ngl.open({
       kind: "segments",
       ds,

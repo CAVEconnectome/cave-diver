@@ -75,29 +75,45 @@ def synthesize_num_soma() -> dict:
 
 
 def synthesize_table() -> dict:
-    """`_fetch_decoration_table` output: `{root_id_int: {col: val, ...}}`
-    where col types include str (cell_type), int (score), float
-    (confidence), bool (a flag). Ragged: the third root carries only a
-    subset of the columns, which is the case the records codec's
-    null-means-absent convention has to get right."""
+    """`_fetch_decoration_table` output: `{root_id_int: [record, ...]}`.
+
+    Column types span str (cell_type), int (score), float (confidence) and
+    bool (a flag). Two shapes the codec has to get right:
+
+    - **Ragged records** — the third root carries only a subset of the
+      columns, exercising the null-means-absent convention.
+    - **A root with two rows** — the fourth root is where the source table
+      is not m:1 onto cells. The long layout exists to preserve exactly
+      this; a wide, root-keyed encoding would silently keep one of them.
+    """
     return {
-        864691135000000001: {
-            "cell_type": "L4_pyramidal",
-            "status": "open",
-            "confidence": 0.92,
-            "n_reviews": 3,
-            "verified": True,
-        },
-        864691135000000002: {
-            "cell_type": "Vip",
-            "status": "closed",
-            "confidence": 0.55,
-            "n_reviews": 1,
-            "verified": False,
-        },
-        864691135000000003: {
-            "cell_type": "Sst",
-        },
+        864691135000000001: [
+            {
+                "cell_type": "L4_pyramidal",
+                "status": "open",
+                "confidence": 0.92,
+                "n_reviews": 3,
+                "verified": True,
+            }
+        ],
+        864691135000000002: [
+            {
+                "cell_type": "Vip",
+                "status": "closed",
+                "confidence": 0.55,
+                "n_reviews": 1,
+                "verified": False,
+            }
+        ],
+        864691135000000003: [
+            {
+                "cell_type": "Sst",
+            }
+        ],
+        864691135000000004: [
+            {"cell_type": "Pvalb", "status": "open"},
+            {"cell_type": "Sst", "status": "closed"},
+        ],
     }
 
 

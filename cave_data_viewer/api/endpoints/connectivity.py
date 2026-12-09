@@ -1,24 +1,22 @@
 import re
 
-from cachetools.keys import hashkey
 from flask import Blueprint, current_app, jsonify, request
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from ..auth import auth_required
+from ..auth import datastack_view_required
 from ..errors import ApiError
 from ._helpers import (
     bind_request_context,
     make_request_client_factory,
     raise_upstream_or_502,
 )
-from ..services.cache_accessors import get_table_meta_cache
 from ..services.datastack_config import (
     aligned_volume_config_for,
     check_live_allowed,
     load_datastack_config,
     resolve_synapse_config,
 )
-from ..services.keys import is_live
+from ..services.decoration_tables import validate_decoration_tables
 from ..services.neuron import NeuronQuery, connectivity_bundle, suggest_current_root
 from ..services.spatial import build_spatial_provider
 from ..services.timing import timer
@@ -34,14 +32,6 @@ bp = Blueprint("connectivity", __name__, url_prefix="/datastacks")
 # `synapse_columns` becomes a projection. Each gets a shape + size + value
 # check here so the failure mode is a 422 rather than N upstream queries
 # or an arbitrary pandas method dispatched by name.
-
-# Each named decoration table costs one CAVE round-trip on a cold cache.
-# The SPA offers a handful; 16 is generous headroom for a saved recipe.
-_MAX_DECORATION_TABLES = 16
-
-# CAVE table / view names. Deliberately narrow — the value is
-# interpolated into upstream query calls.
-_TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 # Column identifiers, used to index a DataFrame.
 _COLUMN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -63,82 +53,6 @@ class _AggregationRuleModel(BaseModel):
 
     column: str
     agg: str
-
-
-def _validate_decoration_tables(ds: str, mat_version, raw) -> list[str]:
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        raise ApiError(
-            422, "invalid_decoration_tables", "decoration_tables must be a list"
-        )
-    if len(raw) > _MAX_DECORATION_TABLES:
-        raise ApiError(
-            422,
-            "invalid_decoration_tables",
-            f"At most {_MAX_DECORATION_TABLES} decoration tables per request; "
-            f"got {len(raw)}.",
-        )
-    tables: list[str] = []
-    for name in raw:
-        if not isinstance(name, str) or not _TABLE_NAME_RE.match(name):
-            raise ApiError(
-                422,
-                "invalid_decoration_tables",
-                f"decoration table name is not a valid CAVE table name: {name!r}",
-            )
-        if name not in tables:
-            tables.append(name)
-    _reject_unknown_decoration_tables(ds, mat_version, tables)
-    return tables
-
-
-def _reject_unknown_decoration_tables(ds: str, mat_version, tables: list[str]) -> None:
-    """Membership-check against the datastack's real table/view list.
-
-    The per-datastack YAML has no allowlist of decoration tables — any
-    CAVE table can be attached, and nothing in the config declares which
-    ones are permitted. So the authority is CAVE's own table set, which
-    `/datastacks/<ds>/tables` has already fetched and
-    cached under `dcv_table_meta_cache` (the SPA always loads it before
-    it can offer a decoration picker).
-
-    Deliberately a cache-only check: on a cold cache we skip validation
-    rather than pay an extra CAVE round-trip inside every
-    `/connectivity` request. An unknown name then fails as it always
-    did, at the decoration query itself.
-    """
-    if not tables:
-        return
-    known = _cached_table_names(ds, mat_version)
-    if known is None:
-        return
-    unknown = [t for t in tables if t not in known]
-    if unknown:
-        raise ApiError(
-            422,
-            "unknown_decoration_table",
-            f"unknown decoration table(s) for datastack {ds!r}: "
-            f"{', '.join(sorted(unknown))}",
-            hint="Pick from the tables listed by /datastacks/<ds>/tables.",
-            details={"unknown_tables": sorted(unknown)},
-        )
-
-
-def _cached_table_names(ds: str, mat_version) -> set[str] | None:
-    """Table + view names for `(ds, mat_version)`, or None if not cached."""
-    try:
-        live_mode = is_live(mat_version)
-        cache_key = hashkey(
-            "tables_and_views", ds, "live" if live_mode else int(mat_version)
-        )
-        hit = get_table_meta_cache().get(cache_key)
-    except Exception:
-        return None
-    if hit is None:
-        return None
-    items = (hit[0] or {}).get("tables") or []
-    return {item.get("name") for item in items if item.get("name")}
 
 
 def _validate_aggregation_rules(raw) -> dict[str, dict]:
@@ -215,7 +129,7 @@ def _validate_synapse_columns(raw) -> list[str]:
 
 
 @bp.route("/<ds>/neuron/<int:root_id>/connectivity", methods=["POST"])
-@auth_required
+@datastack_view_required
 def connectivity(ds: str, root_id: int):
     body = request.get_json(silent=True) or {}
     include = body.get("include")
@@ -229,7 +143,7 @@ def connectivity(ds: str, root_id: int):
 
     # Body validation runs before any CAVEclient construction so a
     # malformed request costs zero upstream calls.
-    decoration_tables = _validate_decoration_tables(
+    decoration_tables = validate_decoration_tables(
         ds, mat_version, body.get("decoration_tables")
     )
     raw_rules = body.get("synapse_aggregation_rules")

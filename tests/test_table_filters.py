@@ -121,3 +121,43 @@ def test_rows_endpoint_reports_invalid_filter_as_422(client):
     resp = client.get(f"{ROWS_URL}?desired_resolution=4")
     assert resp.status_code == 422
     assert resp.get_json()["code"] == "invalid_filter"
+
+
+# --- decoration params are the endpoint's, never CAVE's ----------------------
+
+def test_decoration_params_are_not_forwarded_as_filters():
+    """`dec` / `dec_join_column` / `dec_filter` drive decoration merging and
+    are consumed by the endpoint itself.
+
+    If any leaked into `parse_filters` it would reach CAVE as a column
+    kwarg and surface as a 502 from deep inside caveclient. Reserving them
+    has a cost worth stating: a table with a real column named `dec`
+    becomes unfilterable on it. The `dec_` prefix keeps that surface
+    narrow, and no CAVE schema in practice uses these names.
+    """
+    assert parse_filters({
+        "dec": "proofreading_status_and_strategy",
+        "dec_join_column": "pt_root_id",
+        "dec_filter": "prf.status_axon:eq:t",
+    }) == {}
+
+
+def test_decoration_params_do_not_disturb_real_filters():
+    assert parse_filters({
+        "dec": "prf",
+        "cell_type": "BC",
+        "volume__gte": "100",
+    }) == {"cell_type": "BC", "volume": {">=": 100}}
+
+
+def test_dotted_filter_names_are_still_rejected():
+    """Merged (`<table>.<col>`) predicates use the `?dec_filter=` clause
+    grammar, applied post-merge in pandas. They must never open a dotted
+    path through the SQL-side filter parser — a dotted key here would
+    become an invalid CAVE column kwarg, and the two filter families have
+    different semantics (NA-fails-every-op, bool coercion) that must not be
+    silently conflated. See the `col.name` case in the parametrize above.
+    """
+    with pytest.raises(ApiError) as caught:
+        parse_filters({"proofreading_status_and_strategy.status_axon": "t"})
+    assert caught.value.code == "invalid_filter"

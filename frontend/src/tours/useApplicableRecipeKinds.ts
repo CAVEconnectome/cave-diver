@@ -11,17 +11,26 @@
 import { useLocation } from "react-router-dom";
 
 import type { RecipeKind } from "../api/types";
+import { type ViewFamily, pathFamily } from "../hooks/useViewSnapshot";
+import { ALL_KINDS } from "./adapters/registry";
 
-const ROUTE_TO_KINDS: Record<string, RecipeKind[]> = {
-  "/neuron": ["connectivity"],
-  "/explore": ["explorer"],
-  // Landing shows both — the page renders a kind chip per card so the
-  // user can tell which view a recipe opens in.
-  "/": ["connectivity", "explorer"],
+/** Keyed by view *family*, not by exact pathname.
+ *
+ *  `/tables/:name` is a dynamic route, so an exact-pathname map never
+ *  matched it — `/tables/syn_v1` is not `"/tables"`. `pathFamily` already
+ *  collapses `/tables` and `/tables/*` to one family for the view-snapshot
+ *  layer, so reusing it keeps one definition of "which view am I in". */
+const FAMILY_TO_KINDS: Record<ViewFamily, RecipeKind[]> = {
+  neuron: ["connectivity"],
+  explore: ["explorer"],
+  tables: ["tables"],
 };
 
 export function useApplicableRecipeKinds(): Set<RecipeKind> {
   const { pathname } = useLocation();
-  const kinds = ROUTE_TO_KINDS[pathname] ?? [];
-  return new Set(kinds);
+  // Landing shows everything — the page renders a kind chip per card so the
+  // user can tell which view a recipe opens in.
+  if (pathname === "/") return new Set(ALL_KINDS);
+  const family = pathFamily(pathname);
+  return new Set(family ? FAMILY_TO_KINDS[family] : []);
 }

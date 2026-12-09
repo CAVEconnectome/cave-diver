@@ -1,4 +1,5 @@
 import type { ConnectivityBundle } from "../api/types";
+import { bareColumnKey } from "../plots/columns";
 import { displayName, formatCell } from "./tableColumns";
 
 /**
@@ -17,11 +18,6 @@ import { displayName, formatCell } from "./tableColumns";
  */
 interface Props {
   bundle: ConnectivityBundle;
-}
-
-function bareColumnName(key: string): string {
-  const i = key.indexOf(".");
-  return i >= 0 ? key.slice(i + 1) : key;
 }
 
 function isEmpty(v: unknown): boolean {
@@ -70,7 +66,7 @@ export function CellDetails({ bundle }: Props) {
           <dl className="cell-details-list">
             {items.map(({ col, value }) => (
               <div className="cell-details-row" key={col}>
-                <dt>{displayName(bareColumnName(col), labelOverrides)}</dt>
+                <dt>{displayName(bareColumnKey(col), labelOverrides)}</dt>
                 <dd>{formatCell(value)}</dd>
               </div>
             ))}

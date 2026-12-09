@@ -14,7 +14,7 @@ kind                 format                notes
 ===================  ====================  ==========================
 ``synapse``          parquet               ``pa.Table.from_pandas``
 ``num_soma``         parquet (records)     wide ``root_id`` + columns
-``table``            parquet (records)     wide ``root_id`` + columns
+``table``            parquet (records)     long ``root_id`` + columns
 ``spatial_features`` zip of parquet+json   dataclass, three members
 ``cell_id_universe`` zip of parquet+json   dataclass, three dicts
 ``unique_values``    json                  ``{column: [values]}``
@@ -174,9 +174,63 @@ def records_to_table(
     infer take the same JSON fallback. Both are recorded in
     ``cdv_json_columns`` so the reader knows which columns to decode.
     """
+    return _pairs_to_table(mapping.items(), key_name=key_name)
+
+
+def multi_records_to_table(
+    mapping: dict[int, list[dict[str, Any]]], *, key_name: str = "root_id"
+) -> pa.Table:
+    """Convert `{int: [record, ...]}` to a LONG table — one row per record,
+    with the key repeated.
+
+    Decoration snapshots keep every row CAVE returned for a root, so a
+    table that is not m:1 onto cells can be detected rather than silently
+    collapsed. That shape cannot use the wide encoding: it is keyed by
+    root, and a repeated key would overwrite on decode.
+    """
+    pairs: list[tuple[Any, dict[str, Any]]] = []
+    for key, records in mapping.items():
+        if not isinstance(records, list):
+            raise CodecError(
+                f"records for key {key!r} must be a list, got "
+                f"{type(records).__name__}"
+            )
+        for record in records:
+            pairs.append((key, record))
+    return _pairs_to_table(pairs, key_name=key_name)
+
+
+def table_to_multi_records(
+    table: pa.Table, *, key_name: str = "root_id"
+) -> dict[int, list[dict[str, Any]]]:
+    """Inverse of :func:`multi_records_to_table`.
+
+    Row order within a key is preserved, which matters only for
+    reproducibility — no consumer treats the first row as privileged.
+    """
+    if key_name not in table.column_names:
+        raise CodecError(f"records payload is missing the {key_name!r} column")
+    meta = table.schema.metadata or {}
+    json_columns = set(json.loads((meta.get(_JSON_COLUMNS_KEY) or b"[]").decode()))
+    out: dict[int, list[dict[str, Any]]] = {}
+    for row in table.to_pylist():
+        key = row.get(key_name)
+        record: dict[str, Any] = {}
+        for column, value in row.items():
+            if column == key_name or value is None:
+                continue
+            record[column] = json.loads(value) if column in json_columns else value
+        out.setdefault(int(key), []).append(record)
+    return out
+
+
+def _pairs_to_table(
+    pairs, *, key_name: str = "root_id"
+) -> pa.Table:
+    """Shared encoder for `(key, record)` pairs. Keys may repeat."""
     keys: list[int] = []
     records: list[dict[str, Any]] = []
-    for key, record in mapping.items():
+    for key, record in pairs:
         if not isinstance(record, dict):
             raise CodecError(
                 f"record for key {key!r} must be a dict, got "
@@ -349,6 +403,28 @@ class ParquetRecordsCodec:
     def decode(self, data: bytes) -> tuple[dict[int, dict[str, Any]], float]:
         table = _bytes_to_table(data)
         return table_to_records(table), _fetched_at_from(table)
+
+
+class ParquetMultiRecordsCodec:
+    """`{root_id: [record, ...]}` decoration snapshots.
+
+    Written LONG — one row per source record, root id repeated — because
+    the snapshot deliberately keeps every row CAVE returned for a root.
+    Collapsing to one row per root here would re-introduce exactly the
+    silent data loss the list shape exists to prevent.
+    """
+
+    extension = ".parquet"
+    content_type = PARQUET_CONTENT_TYPE
+
+    def encode(self, value: Any, fetched_at: float) -> bytes:
+        if not isinstance(value, dict):
+            raise CodecError(f"expected a dict, got {type(value).__name__}")
+        return _table_to_bytes(multi_records_to_table(value), fetched_at=fetched_at)
+
+    def decode(self, data: bytes) -> tuple[dict[int, list[dict[str, Any]]], float]:
+        table = _bytes_to_table(data)
+        return table_to_multi_records(table), _fetched_at_from(table)
 
 
 class JsonCodec:
@@ -639,7 +715,7 @@ def _untranspose(
 
 CODECS: dict[str, Codec] = {
     "num_soma": ParquetRecordsCodec(),
-    "table": ParquetRecordsCodec(),
+    "table": ParquetMultiRecordsCodec(),
     "synapse": ParquetFrameCodec(),
     "spatial_features": SpatialFeaturesCodec(),
     "unique_values": JsonCodec(),

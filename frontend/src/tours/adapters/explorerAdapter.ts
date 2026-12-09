@@ -80,7 +80,7 @@ const EXPLORER_FIELDS: readonly ExplorerField[] = [
 
 export const explorerAdapter: RecipeKindAdapter<ExplorerRecipe> = {
   kind: "explorer",
-  openRoute: "/explore",
+  openPath: () => "/explore",
 
   parseFromUrl(params, meta) {
     const extras = meta.extras ?? {};
