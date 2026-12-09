@@ -46,6 +46,7 @@ plain-vanilla single-pod deployment.
 | `CDV_THREADS` | int | `8` | Per-pod Gunicorn `gthread` concurrency. Scale CPU/memory and pod count around this value; do not substitute additional worker processes. |
 | `CDV_TIMEOUT` | int (seconds) | `120` | Gunicorn worker timeout. Sized for cold CAVE fetches on heavily-connected neurons (synapse + cell-type + soma fetches can stack to 30s+ on first request). |
 | `CDV_GRACEFUL_TIMEOUT` | int (seconds) | `90` | Gunicorn's graceful worker-shutdown window. The Kubernetes pod termination grace must be longer (the chart defaults to 120s) so the worker-exit hook still has time to stop refreshers and drain pending GCS writes. |
+| `CDV_KEEPALIVE` | int (seconds) | `75` | Gunicorn's idle keep-alive on connections from the ingress. Must exceed the proxy's upstream keep-alive (ingress-nginx: 60s); if the app closes an idle connection first, the proxy can reuse it at the same instant and return a 502. |
 | `CDV_SPA_DIR` | path | `frontend/dist` (relative to `WORKDIR`) | Where the built React SPA lives. Override if you've built into a non-default path. |
 | `CDV_CORS_ORIGINS` | comma-separated list | *(empty — CORS disabled)* | Allowed cross-origin origins for the API. **Empty by default:** the deployed SPA is same-origin (Flask serves `frontend/dist` under the same prefix), so `CORS(...)` is not installed at all unless this is set. A default that echoed a dev origin back with `supports_credentials` was a cookie-theft surface nobody asked for. Local dev sets `CDV_CORS_ORIGINS=http://localhost:5173` only if it wants to bypass the Vite proxy. |
 | `CDV_SPELUNKER_URL` | URL | `https://spelunker.cave-explorer.org` | Base URL the backend uses when minting Neuroglancer links. |
@@ -189,7 +190,7 @@ identical in spirit but skip the type coercion (all string-valued):
 - `AUTH_DISABLED` — middle-auth-client's own switch; read only to
   **reject** it (see Auth above).
 - `CDV_PORT`, `CDV_HOST`, `CDV_WORKERS`, `CDV_THREADS`, `CDV_TIMEOUT`,
-  `CDV_GRACEFUL_TIMEOUT` — runtime knobs read by the
+  `CDV_GRACEFUL_TIMEOUT`, `CDV_KEEPALIVE` — runtime knobs read by the
   Dockerfile's gunicorn CMD and by `run_api.py` (`CDV_HOST` by
   `run_api.py` alone).
 
