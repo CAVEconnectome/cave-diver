@@ -141,7 +141,8 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     CDV_WORKERS=1 \
     CDV_THREADS=8 \
     CDV_TIMEOUT=120 \
-    CDV_GRACEFUL_TIMEOUT=90
+    CDV_GRACEFUL_TIMEOUT=90 \
+    CDV_KEEPALIVE=75
 
 EXPOSE 8000
 
@@ -184,6 +185,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # I/O-bound (CAVE + GCS round-trips), so threads release the GIL during the
 # wait. Scale out with pods (CPU-based HPA), never with workers.
 #
+# `--keep-alive` is CDV_KEEPALIVE=75 because gunicorn's default (2s) is far
+# below ingress-nginx's upstream keep-alive (60s). When the app closes an
+# idle connection first, nginx can pick the same connection for the next
+# request at that instant and the user gets a sporadic 502. The app side
+# must always outlast the proxy side. gthread parks idle keep-alive
+# connections in its poller, so they do not occupy worker threads.
+#
 # `--timeout` defaults to 30s; bumped to CDV_TIMEOUT=120 because cold
 # CAVE round-trips on a heavily-connected neuron (synapse fetch ~5s
 # per direction + cell-type table fetch ~10-15s + soma table fetch
@@ -199,6 +207,7 @@ CMD ["sh", "-c", "exec gunicorn \
         --threads ${CDV_THREADS} \
         --timeout ${CDV_TIMEOUT} \
         --graceful-timeout ${CDV_GRACEFUL_TIMEOUT} \
+        --keep-alive ${CDV_KEEPALIVE} \
         --worker-tmp-dir /dev/shm \
         --access-logfile - \
         --access-logformat '%(h)s %(l)s %(u)s %(t)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s \"%(a)s\"' \
