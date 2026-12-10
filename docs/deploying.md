@@ -118,9 +118,11 @@ applying it rolls the deployment.
 
 ## 4. Sizing
 
-The chart defaults target the lightweight node pool: 1 GiB memory limit,
-768 MiB request, and a 256 MB cache budget (`CDV_CACHE_MEMORY_BUDGET_MB`,
-chart value `caveDiver.cacheMemoryBudgetMb`).
+The chart defaults are a 1 GiB memory limit, a 768 MiB request, and a
+256 MB cache budget (`CDV_CACHE_MEMORY_BUDGET_MB`, chart value
+`caveDiver.cacheMemoryBudgetMb`), on the standard node pool. Set
+`caveDiver.nodePool` to run elsewhere; the pod is too large for an
+`e2-small`.
 
 Measured with image v2.2.9 against datastack v1dd, one pod under a 1 GiB
 limit:
