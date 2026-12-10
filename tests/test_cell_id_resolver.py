@@ -483,3 +483,50 @@ def test_reverse_alt_tables_custom_columns():
         root_ids=[100, 200, 999],
     )
     assert out == {100: 10, 200: 20, 999: None}
+
+
+# --- a lookup resource the datastack does not have ------------------------
+
+
+class _MissingAccessor:
+    """Stands in for caveclient's views/tables accessor, which resolves a
+    name with getattr and so raises AttributeError for an unknown one."""
+
+    def __getitem__(self, name):
+        raise AttributeError(name)
+
+
+class _PresentAccessor:
+    def __getitem__(self, name):
+        return lambda **filters: ("factory", name, filters)
+
+
+class _LookupClient:
+    def __init__(self, views, tables):
+        self.materialize = type("M", (), {"views": views, "tables": tables})()
+
+
+@pytest.mark.parametrize("kind", ["view", "table"])
+def test_missing_lookup_resource_is_a_config_error_naming_it(kind):
+    from cave_data_viewer.api.errors import ApiError
+    from cave_data_viewer.api.services.cell_id import _lookup_query_factory
+
+    client = _LookupClient(_MissingAccessor(), _MissingAccessor())
+    with pytest.raises(ApiError) as excinfo:
+        _lookup_query_factory(client, "minnie_only_lookup", kind, id=[1])
+    err = excinfo.value
+    assert err.status == 500
+    assert err.code == "cell_id_lookup_misconfigured"
+    assert "minnie_only_lookup" in err.message
+    assert err.details == {"kind": kind, "name": "minnie_only_lookup"}
+
+
+def test_present_lookup_resource_gets_the_filters():
+    from cave_data_viewer.api.services.cell_id import _lookup_query_factory
+
+    client = _LookupClient(_PresentAccessor(), _MissingAccessor())
+    assert _lookup_query_factory(client, "lookup", "view", id=[1, 2]) == (
+        "factory",
+        "lookup",
+        {"id": [1, 2]},
+    )
