@@ -101,6 +101,14 @@ _DEFAULTS = {
     # single-synapse tail) so ordinary cells are never truncated and
     # count-based analyses are not silently biased.
     "MAX_PARTNERS": 20000,
+    # Byte limit shared by every in-process (L1) cache, in MB; 0 = unlimited.
+    # The caches are bounded by entry count, which says nothing about memory:
+    # entries run from a few hundred bytes to hundreds of MB. Over the limit,
+    # the least-recently-used entry across all caches is evicted. L1 is a
+    # front for GCS and CAVE, so that costs a re-read, never data. Size it
+    # well under the pod's memory limit — the process needs room besides the
+    # caches for the interpreter (~200 MB) and for requests in flight.
+    "CACHE_MEMORY_BUDGET_MB": 1024,
 }
 
 

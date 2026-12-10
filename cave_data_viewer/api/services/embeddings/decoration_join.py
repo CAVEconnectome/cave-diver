@@ -31,9 +31,11 @@ per-table flag in the datastack YAML) and short-circuit.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
 from ..cache_accessors import decoration_cache_key
+from ..columnar_lookup import lookup_values
 from ..keys import is_live
 from .resolver import resolve_cell_ids_to_root_ids
 
@@ -46,13 +48,16 @@ def get_decoration_table_snapshot(
     ds: str,
     mat_version: int | str | None,
     table: str,
-) -> dict[int, dict[str, Any]]:
+) -> Mapping[int, dict[str, Any]]:
     """Return the ``{root_id: row_dict}`` m:1 view of a decoration table.
 
     The cache holds every row CAVE returned (``{root_id: [record, ...]}``)
     so a table that is not m:1 onto cells can be *detected*; this accessor
     returns the projection callers can actually interpret — roots with a
-    single row. Roots with several are omitted, exactly as before.
+    single row. Roots with several are omitted, exactly as before. For a
+    cached columnar table this is a view over it, not a copy — read many
+    roots at once with ``columnar_lookup.lookup_values`` /
+    ``lookup_records``.
 
     Cache-first: if the existing decoration service holds the snapshot,
     return it directly (free). On a cold miss, fetch the table from CAVE
@@ -70,6 +75,14 @@ def get_decoration_table_snapshot(
         _fetch_decoration_table,
         get_decoration_service,
         unambiguous_rows,
+    )
+    from ..decoration_tables import reject_disallowed_decoration_tables
+
+    # Every explorer decoration — explicit `?dec=` or auto-attached from a
+    # `<table>.<col>` channel / `?cells=` predicate — funnels through here,
+    # so this is where a disallowed table is stopped on those paths.
+    reject_disallowed_decoration_tables(
+        ds, [table], client_factory=client_factory
     )
 
     service = get_decoration_service()
@@ -152,10 +165,21 @@ def join_decoration_column(
         client_factory=client_factory, ds=ds, mat_version=mat_version, table=table,
     )
 
-    # Step 3: positional projection.
+    # Step 3: positional projection. One vectorized read for every
+    # resolved root; the per-cell loop below only classifies.
+    looked_up = lookup_values(
+        snapshot,
+        [
+            int(res.root_id)
+            if res.status == "ok" and res.root_id is not None
+            else None
+            for res in resolutions
+        ],
+        column,
+    )
     stats = {"ok": 0, "missing": 0, "ambiguous": 0, "no_decoration": 0}
     values: list[Any] = []
-    for res in resolutions:
+    for res, val in zip(resolutions, looked_up):
         if res.status == "missing":
             stats["missing"] += 1
             values.append(None)
@@ -165,19 +189,13 @@ def join_decoration_column(
             values.append(None)
             continue
         # ok
-        row = snapshot.get(int(res.root_id)) if res.root_id is not None else None
-        if row is None:
-            # Root resolved but the decoration table doesn't carry it —
-            # distinct from "cell didn't resolve at all", and useful to
-            # surface separately so users can tell "this mat_version
-            # doesn't have <table> entries for these cells".
-            stats["no_decoration"] += 1
-            values.append(None)
-            continue
-        val = row.get(column)
         if val is None:
-            # Row exists but the specific column is null. Bucket as
-            # no_decoration — same UX as "not in table" from the user's
+            # Either the root resolved but the decoration table doesn't
+            # carry it — distinct from "cell didn't resolve at all", and
+            # useful to surface separately so users can tell "this
+            # mat_version doesn't have <table> entries for these cells" —
+            # or the row exists but the specific column is null. Both
+            # bucket as no_decoration: same UX from the user's
             # perspective.
             stats["no_decoration"] += 1
             values.append(None)

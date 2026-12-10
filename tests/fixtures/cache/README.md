@@ -18,8 +18,8 @@ so a no-op regeneration produces a clean diff.
 | kind | codec | fixture |
 | --- | --- | --- |
 | `synapse` | `ParquetFrameCodec` | `sample.parquet` |
-| `num_soma` | `ParquetRecordsCodec` | `sample.parquet` |
-| `table` | `ParquetRecordsCodec` | `sample.parquet` |
+| `num_soma` | `SomaLookupCodec` | `sample.parquet` |
+| `table` | `DecorationTableCodec` | `sample.parquet` |
 | `spatial_features` | `SpatialFeaturesCodec` | `sample.zip` |
 | `cell_id_universe` | `CellUniverseCodec` | `sample.zip` |
 | `unique_values` | `JsonCodec` | `sample.json` |

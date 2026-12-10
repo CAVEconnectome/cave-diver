@@ -58,6 +58,11 @@ export interface TableListItem {
   /** Row count on the materialized version we queried metadata against.
    *  Null when CAVE didn't populate `valid_row_count` for this table. */
   row_count?: number | null;
+  /** False when the table / view may not be attached as a decoration: it
+   *  is on the datastack YAML's `decoration_disallow` list or is the
+   *  datastack's synapse table (a decoration fetches the whole table).
+   *  Still browsable. Decoration pickers filter on `isDecoratable`. */
+  decoratable?: boolean;
 }
 
 export interface TablesResponse {

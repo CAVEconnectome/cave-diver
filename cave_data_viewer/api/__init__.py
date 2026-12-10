@@ -109,6 +109,11 @@ def _report_startup_config(app: Flask) -> None:
 
     metadata_cache = configure_server_metadata_cache()
 
+    from .services.swr import configure_memory_budget
+
+    budget_mb = max(0, int(app.config.get("CACHE_MEMORY_BUDGET_MB") or 0))
+    configure_memory_budget(budget_mb * 1024 * 1024)
+
     with app.app_context():
         report = startup_config_report()
         bucket = app.config.get("GCS_CACHE_BUCKET")
@@ -125,6 +130,7 @@ def _report_startup_config(app: Flask) -> None:
                 "dev_auth_bypass": is_dev_bypass(),
                 "cors_origins": list(app.config.get("CORS_ORIGINS") or []),
                 "max_partners": app.config.get("MAX_PARTNERS"),
+                "cache_memory_budget_mb": budget_mb or "unlimited",
                 "cave_metadata_cache": metadata_cache,
                 "workers": os.environ.get("CDV_WORKERS"),
                 "threads": os.environ.get("CDV_THREADS"),

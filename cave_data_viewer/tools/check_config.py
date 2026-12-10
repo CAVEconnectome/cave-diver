@@ -46,6 +46,7 @@ from cave_data_viewer.api.services.embeddings.manifest import FeatureTableSpec
 from cave_data_viewer.api.services.links import LinkTemplate
 from cave_data_viewer.api.services.plots import PlotSpec
 from cave_data_viewer.api.services.recipe_registry import RecipeRegistry
+from cave_data_viewer.api.services.recipes import recipe_decoration_tables
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -143,12 +144,20 @@ def _check_recipe_content(config_root: Path, *, quiet: bool) -> list[str]:
             continue
         for datastack_dir in sorted(path for path in root.iterdir() if path.is_dir()):
             loaded = {item["id"]: item for item in getter(datastack_dir.name)}
+            disallowed = _decoration_disallow(config_root, datastack_dir.name)
             for path in _yaml_files(datastack_dir):
                 item = loaded.get(path.stem)
                 item_errors: list[str] = []
                 if item is None:
                     item_errors.append(
                         f"{path}: rejected by RecipeRegistry (see warning above)"
+                    )
+                elif blocked := [
+                    t for t in recipe_decoration_tables(item) if t in disallowed
+                ]:
+                    item_errors.append(
+                        f"{path}: attaches decoration table(s) on the "
+                        f"datastack's decoration_disallow list: {blocked}"
                     )
                 elif label == "example" and item.get("thumbnail"):
                     thumbnail = item["thumbnail"]
@@ -159,6 +168,24 @@ def _check_recipe_content(config_root: Path, *, quiet: bool) -> list[str]:
                 errors.extend(item_errors)
                 _print_result(label, path, item_errors, quiet=quiet)
     return errors
+
+
+def _decoration_disallow(config_root: Path, datastack: str) -> set[str]:
+    """`decoration_disallow` from this bundle's `<datastack>.yaml`.
+
+    This bundle only — the runtime deep-merges every config directory,
+    so a list declared in another bundle is not seen here. The implicit
+    synapse-table entry comes from CAVE and is not checked offline.
+    """
+    path = config_root / "datastacks" / f"{datastack}.yaml"
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return set()
+    names = data.get("decoration_disallow") if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        return set()
+    return {n for n in names if isinstance(n, str)}
 
 
 def _local_parquet_path(spec: FeatureTableSpec, yaml_path: Path) -> Path | None:

@@ -319,8 +319,9 @@ def test_reverse_uses_exact_fallback_universe_key_without_app_context():
     cfg = DatastackConfig.model_validate(
         {"cell_id_lookup": {"kind": "view", "name": "nuc_view"}}
     )
-    cell_id_mod._universe_mat[("ds_test", 42, "nuc_view", "view", "id", "v3")] = (
-        CellUniverse(cell_to_root={10: 100}, root_to_cell={100: 10})
+    cell_id_mod._universe_mat.set(
+        ("ds_test", 42, "nuc_view", "view", "id", "v3"),
+        CellUniverse(cell_to_root={10: 100}, root_to_cell={100: 10}),
     )
 
     out = root_ids_to_cell_ids(
@@ -338,8 +339,9 @@ def test_reverse_cached_universe_still_requires_main_table_for_misses():
     cfg = DatastackConfig.model_validate(
         {"cell_id_lookup": {"kind": "view", "name": "nuc_view"}}
     )
-    cell_id_mod._universe_mat[("ds_test", 42, "nuc_view", "view", "id", "v3")] = (
-        CellUniverse(cell_to_root={10: 100}, root_to_cell={100: 10})
+    cell_id_mod._universe_mat.set(
+        ("ds_test", 42, "nuc_view", "view", "id", "v3"),
+        CellUniverse(cell_to_root={10: 100}, root_to_cell={100: 10}),
     )
 
     with pytest.raises(ValueError, match="root_id_lookup_main_table"):

@@ -667,6 +667,38 @@ class DatastackConfig(BaseModel):
     # manifest referenced from this block — see FeatureExplorerConfig.
     feature_explorer: FeatureExplorerConfig | None = None
 
+    # ---- decoration disallow list --------------------------------------------
+    # Tables / views that may never be attached as a *decoration*. A
+    # decoration fetches the WHOLE table from CAVE and caches it, which is
+    # fine for a cell-type table and ruinous for a per-synapse one (tens of
+    # millions of rows, minutes to fetch). CAVE exposes no cheap row count
+    # to decide this automatically, so the operator names them here.
+    #
+    # Only attaching is blocked: the table browser still pages through a
+    # disallowed table (`/tables/<table>/rows`), and `/tables` still lists
+    # it (with `decoratable: false`). The datastack's own synapse table
+    # (from CAVE's datastack info) is always disallowed without being
+    # listed. Enforced by `services/decoration_tables.py`.
+    #
+    # A plain list, so an override directory's value *replaces* the base
+    # list (the deep-merge rule) — an override must restate every entry.
+    decoration_disallow: list[str] = Field(default_factory=list)
+
+    @field_validator("decoration_disallow")
+    @classmethod
+    def _check_decoration_disallow(cls, v: list[str]) -> list[str]:
+        """Names must look like CAVE table names — the same shape check
+        the request path applies — so a typo'd entry fails
+        `cdv-check-config` rather than silently never matching."""
+        from .decoration_tables import TABLE_NAME_RE
+
+        bad = [name for name in v if not TABLE_NAME_RE.match(name)]
+        if bad:
+            raise ValueError(
+                f"decoration_disallow: not valid CAVE table names: {bad!r}"
+            )
+        return list(dict.fromkeys(v))
+
     @field_validator("root_id_lookup_main_table", mode="before")
     @classmethod
     def _coerce_main_table(cls, v):

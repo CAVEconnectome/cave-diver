@@ -9,6 +9,11 @@ cache keys are owned by the service modules — see ``scatter.py``,
 ``seed_summary.py``, ``distance.py``, ``resolve.py`` (which holds both
 ``resolve_roots`` and ``find_cells``).
 
+Every ``dec`` list is held to the datastack's decoration disallow list
+up front (``services/decoration_tables.py``); tables attached implicitly
+by a ``<table>.<col>`` channel or a ``cells`` predicate are stopped at the
+whole-table reader (``get_decoration_table_snapshot``).
+
 Auth gates everything at the same boundary as the rest of the API;
 ``CDV_DEV_AUTH_BYPASS=1`` covers local dev.
 
@@ -37,6 +42,7 @@ from ._helpers import (
 )
 from ..errors import ApiError
 from ..services.datastack_config import load_datastack_config
+from ..services.decoration_tables import reject_disallowed_decoration_tables
 from ..services.embeddings import (
     EmbeddingSpec,
     FeatureTableSpec,
@@ -121,6 +127,7 @@ def scatter(ds: str, feature_table_id: str, embedding_id: str):
         ds, mat_version, feature_table=feature_table_id, embedding=embedding_id
     )
     decoration_tables = parse_decoration_tables(request.args.get("dec"))
+    reject_disallowed_decoration_tables(ds, decoration_tables)
 
     client_factory = make_request_client_factory(ds, mat_version)
     return jsonify(
@@ -176,6 +183,7 @@ def column(ds: str, feature_table_id: str, column: str):
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
     bind_request_context(ds, mat_version, feature_table=feature_table_id)
     decoration_tables = parse_decoration_tables(request.args.get("dec"))
+    reject_disallowed_decoration_tables(ds, decoration_tables)
 
     client_factory = make_request_client_factory(ds, mat_version)
     return jsonify(
@@ -222,6 +230,7 @@ def cells(ds: str, feature_table_id: str):
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
     bind_request_context(ds, mat_version, feature_table=feature_table_id)
     decoration_tables = parse_decoration_tables(body.get("dec"))
+    reject_disallowed_decoration_tables(ds, decoration_tables)
 
     client_factory = make_request_client_factory(ds, mat_version)
     return jsonify(
@@ -328,6 +337,7 @@ def column_histogram(ds: str, feature_table_id: str, column: str):
         raise ApiError(422, "invalid_mat_version", str(exc)) from exc
     bind_request_context(ds, mat_version, feature_table=feature_table_id)
     decoration_tables = parse_decoration_tables(request.args.get("dec"))
+    reject_disallowed_decoration_tables(ds, decoration_tables)
 
     n_bins_raw = request.args.get("bins", "60")
     try:

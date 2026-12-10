@@ -21,6 +21,7 @@ import {
 } from "../api/queries";
 import type { DecorationTableStatus, PartnerRecord } from "../api/types";
 import type { ApiCallError } from "../api/client";
+import { decorationNotAllowedTables } from "../api/decorationTables";
 import { migrateStorageKey } from "../hooks/storageMigration";
 import { useCrossNavHref } from "../hooks/useCrossNavHref";
 import { useNglLink } from "../hooks/useNglLink";
@@ -58,6 +59,7 @@ import {
   buildHeaderGroups,
 } from "./columnOrder";
 import { CellFilterMenu } from "./CellFilterMenu";
+import { DecorationNotAllowedNotice } from "./DecorationNotAllowedNotice";
 import { DecorationPicker } from "./explore/DecorationPicker";
 import { capForNgl, nglScopeTooltip } from "./nglScope";
 
@@ -1033,6 +1035,14 @@ export function TableRowsView() {
           “join on” above
           {joinAmbiguity.length > 0 ? ` (${joinAmbiguity.join(" or ")})` : ""}.
         </p>
+      ) : data.error && decorationNotAllowedTables(data.error) !== null ? (
+        // A stale URL / recipe attached a table the datastack disallows;
+        // the picker above no longer offers it.
+        <DecorationNotAllowedNotice
+          tables={decorationNotAllowedTables(data.error) ?? []}
+          ds={ds}
+          mv={mv}
+        />
       ) : data.error ? (
         <p className="error">{(data.error as Error).message}</p>
       ) : null}

@@ -49,9 +49,12 @@ under the lock the read/write already takes — no new hot-path locking.
 
 from __future__ import annotations
 
+import itertools
 import logging
+import sys
 import threading
 import time
+import weakref
 from concurrent.futures import Future
 from typing import Any, Callable
 
@@ -65,6 +68,240 @@ _DEPRECATED_IMMUTABLE_FLAG = (
     "{cls_name} no longer accepts immutable=True — use {immutable_name} "
     "for immutable-data semantics. See cave_data_viewer/api/services/swr.py."
 )
+
+
+# ============================================================================
+# Memory budget
+# ============================================================================
+#
+# Every L1 cache is bounded by entry count, but entries range from a few
+# hundred bytes (a histogram) to hundreds of MB (an embedding frame), so a
+# count says nothing about how much memory a pod holds. The budget below is
+# the byte bound: one limit shared by every L1 cache in the process, enforced
+# by evicting the globally least-recently-used entry, whichever cache holds
+# it. A per-cache split would strand headroom in caches that happen to be
+# idle; one pool lets whatever is actually in use have it.
+#
+# The L1 layer is a front for GCS (and for CAVE), not the store of record,
+# so evicting under the budget only costs a re-read.
+
+
+# Above this many items a container is sampled rather than walked. A 100k-row
+# decoration lookup is a dict of lists of dicts; walking all of it would add
+# tens of ms to a `set`, and the rows are uniform enough to extrapolate.
+_SAMPLE_ABOVE = 256
+_SAMPLE_SIZE = 128
+_MAX_DEPTH = 8
+
+
+def estimate_nbytes(obj: Any, _depth: int = 0, _seen: set[int] | None = None) -> int:
+    """Approximate in-memory size of a cached value, in bytes.
+
+    An estimate, not an audit: large containers are sampled. It errs toward
+    over-counting, which is the safe direction for a budget. pandas / numpy
+    objects report their own buffers (``deep=True`` so object columns count
+    their strings). A string object met more than once is counted once:
+    row dicts share their key strings, and categorical values are usually
+    one object referenced from every row, so counting each reference would
+    roughly double the figure for a table of records.
+    """
+    if _seen is None:
+        _seen = set()
+    size = sys.getsizeof(obj)
+    if isinstance(obj, (str, bytes)):
+        if id(obj) in _seen:
+            return 0
+        _seen.add(id(obj))
+        return size
+    if obj is None or isinstance(obj, (int, float, bool, bytearray)):
+        return size
+    if _depth >= _MAX_DEPTH:
+        return size
+
+    memory_usage = getattr(obj, "memory_usage", None)
+    if callable(memory_usage):  # pandas DataFrame / Series / Index
+        try:
+            used = memory_usage(deep=True)
+            return int(used.sum() if hasattr(used, "sum") else used)
+        except Exception:  # pragma: no cover - defensive
+            return size
+    nbytes = getattr(obj, "nbytes", None)
+    if isinstance(nbytes, int):  # numpy arrays, pyarrow buffers
+        if getattr(getattr(obj, "dtype", None), "kind", None) != "O":
+            return size + nbytes
+        try:
+            flat = obj.ravel().tolist()
+        except Exception:  # pragma: no cover - defensive
+            return size + nbytes
+        return size + nbytes + _container_nbytes(flat, len(flat), _depth, _seen)
+
+    if isinstance(obj, dict):
+        # Sampled as (key, value) pairs: sampling a flattened key/value
+        # stream at an even stride would land on keys only.
+        return size + _container_nbytes(
+            obj.items(), len(obj), _depth, _seen, pairs=True
+        )
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return size + _container_nbytes(obj, len(obj), _depth, _seen)
+    attrs = getattr(obj, "__dict__", None)
+    if isinstance(attrs, dict):  # dataclasses and plain objects
+        return size + estimate_nbytes(attrs, _depth + 1, _seen)
+    return size
+
+
+def _container_nbytes(
+    items: Any, count: int, depth: int, seen: set[int], *, pairs: bool = False
+) -> int:
+    if count == 0:
+        return 0
+
+    def one(item: Any) -> int:
+        if pairs:
+            return estimate_nbytes(item[0], depth + 1, seen) + estimate_nbytes(
+                item[1], depth + 1, seen
+            )
+        return estimate_nbytes(item, depth + 1, seen)
+
+    if count <= _SAMPLE_ABOVE:
+        return sum(one(item) for item in items)
+    step = count // _SAMPLE_SIZE
+    sampled = [one(item) for item in itertools.islice(items, 0, None, step)]
+    return int(sum(sampled) / len(sampled) * count)
+
+
+class MemoryBudget:
+    """One byte limit shared by every L1 cache in the process.
+
+    Caches register themselves; a ``set`` that takes the total over the limit
+    evicts least-recently-used entries across *all* registered caches until
+    it fits. ``limit_bytes == 0`` means unlimited (the count bounds still
+    apply).
+
+    Lock order is budget → cache, never the reverse: a cache finishes its own
+    write and releases its lock before calling :meth:`enforce`.
+    """
+
+    def __init__(self, limit_bytes: int = 0):
+        self.limit_bytes = int(limit_bytes)
+        self._lock = threading.Lock()
+        self._storages: "weakref.WeakSet[_BaseCacheStorage]" = weakref.WeakSet()
+        self._clock = itertools.count(1)
+        self.evictions = 0
+
+    def tick(self) -> int:
+        return next(self._clock)
+
+    def register(self, storage: "_BaseCacheStorage") -> None:
+        with self._lock:
+            self._storages.add(storage)
+
+    def _snapshot(self) -> list["_BaseCacheStorage"]:
+        with self._lock:
+            return list(self._storages)
+
+    def used_bytes(self) -> int:
+        return sum(storage._cache.nbytes for storage in self._snapshot())
+
+    def enforce(self, protect: tuple["_BaseCacheStorage", Any] | None = None) -> None:
+        """Evict until the total fits. ``protect`` names the entry that was
+        just written: it is never the victim, so a value larger than the
+        whole budget is still cached (alone) rather than silently dropped —
+        callers may read back what they just set."""
+        limit = self.limit_bytes
+        if limit <= 0:
+            return
+        storages = self._snapshot()
+        if sum(storage._cache.nbytes for storage in storages) <= limit:
+            return
+        with self._lock:
+            while sum(storage._cache.nbytes for storage in storages) > limit:
+                victim = None
+                oldest = None
+                for storage in storages:
+                    skip = protect[1] if protect and protect[0] is storage else _NO_KEY
+                    tick = storage._oldest_tick(skip)
+                    if tick is not None and (oldest is None or tick < oldest):
+                        oldest, victim = tick, storage
+                if victim is None:
+                    break
+                skip = protect[1] if protect and protect[0] is victim else _NO_KEY
+                if victim._evict_oldest(skip):
+                    self.evictions += 1
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "limit_bytes": self.limit_bytes,
+            "used_bytes": self.used_bytes(),
+            "evictions": self.evictions,
+        }
+
+
+_NO_KEY = object()
+
+#: Process-wide budget. Unlimited until `configure_memory_budget` is called
+#: (create_app does, from CDV_CACHE_MEMORY_BUDGET_MB).
+memory_budget = MemoryBudget()
+
+
+def configure_memory_budget(limit_bytes: int) -> MemoryBudget:
+    """Set the process-wide L1 byte limit and trim to it. 0 = unlimited."""
+    memory_budget.limit_bytes = max(0, int(limit_bytes))
+    memory_budget.enforce()
+    return memory_budget
+
+
+class _SizedLRU(LRUCache):
+    """``LRUCache`` that also records each entry's byte size and when it was
+    last touched, so the :class:`MemoryBudget` can total the bytes and find
+    the globally oldest entry. Sizes are passed in by the caller (estimated
+    outside the lock); recency comes from the budget's shared clock so ticks
+    are comparable across caches."""
+
+    def __init__(self, maxsize: int, budget: MemoryBudget):
+        super().__init__(maxsize=maxsize)
+        self._budget = budget
+        self._sizes: dict[Any, int] = {}
+        self._ticks: dict[Any, int] = {}
+        self._pending_size = 0
+        self.nbytes = 0
+
+    def put(self, key: Any, value: Any, size: int) -> None:
+        self._pending_size = int(size)
+        self[key] = value
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        size, self._pending_size = self._pending_size, 0
+        super().__setitem__(key, value)  # may evict others via __delitem__
+        self.nbytes += size - self._sizes.get(key, 0)
+        self._sizes[key] = size
+        self._ticks[key] = self._budget.tick()
+
+    def __getitem__(self, key: Any) -> Any:
+        value = super().__getitem__(key)
+        self._ticks[key] = self._budget.tick()
+        return value
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self.nbytes -= self._sizes.pop(key, 0)
+        self._ticks.pop(key, None)
+
+    def clear(self) -> None:
+        # cachetools clears its internals directly rather than through
+        # `__delitem__`, so the size bookkeeping has to be reset here too.
+        super().clear()
+        self._sizes.clear()
+        self._ticks.clear()
+        self.nbytes = 0
+
+    def oldest(self, skip: Any = _NO_KEY) -> tuple[Any, int] | None:
+        best = None
+        for key, tick in self._ticks.items():
+            if key is skip or key == skip:
+                continue
+            if best is None or tick < best[1]:
+                best = (key, tick)
+        return best
 
 
 # ============================================================================
@@ -250,7 +487,7 @@ class _BaseCacheStorage(_SingleFlightCacheMixin):
     """
 
     def __init__(self, *, maxsize: int):
-        self._cache: LRUCache = LRUCache(maxsize=maxsize)
+        self._cache: _SizedLRU = _SizedLRU(maxsize, memory_budget)
         self._lock = threading.Lock()
         self._single_flight = SingleFlight()
         # Counters live under `_lock`, which every read/write already
@@ -259,11 +496,35 @@ class _BaseCacheStorage(_SingleFlightCacheMixin):
         self._misses = 0
         self._sets = 0
         self._sf_waits = 0
+        self._budget_evictions = 0
+        memory_budget.register(self)
+
+    def _store(self, key: Any, value: Any, fetched_at: float) -> None:
+        # Size is estimated before taking the lock (it can cost milliseconds
+        # on a large value), and the budget is enforced after releasing it
+        # (budget → cache is the only permitted lock order).
+        size = estimate_nbytes(value)
+        with self._lock:
+            self._cache.put(key, (value, fetched_at), size)
+            self._sets += 1
+        memory_budget.enforce(protect=(self, key))
+
+    def _oldest_tick(self, skip: Any) -> int | None:
+        with self._lock:
+            oldest = self._cache.oldest(skip)
+        return None if oldest is None else oldest[1]
+
+    def _evict_oldest(self, skip: Any) -> bool:
+        with self._lock:
+            oldest = self._cache.oldest(skip)
+            if oldest is None:
+                return False
+            self._cache.pop(oldest[0], None)
+            self._budget_evictions += 1
+        return True
 
     def set(self, key: Any, value: Any) -> None:
-        with self._lock:
-            self._cache[key] = (value, time.time())
-            self._sets += 1
+        self._store(key, value, time.time())
 
     def set_with_timestamp(self, key: Any, value: Any, fetched_at: float) -> None:
         """Set with an explicit `fetched_at`. Used to promote an L2 entry
@@ -272,9 +533,7 @@ class _BaseCacheStorage(_SingleFlightCacheMixin):
         schedules revalidation for SwrCache; informational only for
         ImmutableCache), not freshly minted.
         """
-        with self._lock:
-            self._cache[key] = (value, fetched_at)
-            self._sets += 1
+        self._store(key, value, fetched_at)
 
     def __contains__(self, key: Any) -> bool:
         # Defers to the subclass's `get` so the TTL gate (SwrCache) or
@@ -294,6 +553,8 @@ class _BaseCacheStorage(_SingleFlightCacheMixin):
             return {
                 "entries": len(self._cache),
                 "maxsize": self._cache.maxsize,
+                "bytes": self._cache.nbytes,
+                "budget_evictions": self._budget_evictions,
                 "hits_l1": self._hits,
                 "hits_l2": 0,
                 "misses": self._misses,
@@ -565,6 +826,8 @@ class _BaseLayeredCache(_SingleFlightCacheMixin):
             return {
                 "entries": l1_stats["entries"],
                 "maxsize": l1_stats["maxsize"],
+                "bytes": l1_stats["bytes"],
+                "budget_evictions": l1_stats["budget_evictions"],
                 "hits_l1": self._hits_l1,
                 "hits_l2": self._hits_l2,
                 "misses": self._misses,

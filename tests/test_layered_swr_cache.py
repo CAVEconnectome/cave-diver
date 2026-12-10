@@ -441,6 +441,8 @@ def test_layered_immutable_cache_retention_dispatch():
 _STATS_KEYS = {
     "entries",
     "maxsize",
+    "bytes",
+    "budget_evictions",
     "hits_l1",
     "hits_l2",
     "misses",

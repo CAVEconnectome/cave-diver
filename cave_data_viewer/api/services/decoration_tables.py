@@ -4,7 +4,7 @@ Shared by every surface that lets the user attach annotation tables to a
 working set: `/connectivity` (JSON body `decoration_tables`), the table
 browser's `/rows` (`?dec=`), and the plot / embeddings paths.
 
-Two responsibilities:
+Three responsibilities:
 
 - **Shape + size**, via :func:`validate_decoration_tables` — a name has to
   look like a CAVE table name and the list has to be bounded, because each
@@ -14,11 +14,29 @@ Two responsibilities:
   table can be attached, and nothing in the config declares which are
   permitted), so the authority is CAVE's own table+view list as already
   fetched and cached by `/datastacks/<ds>/tables`.
+- **Disallow list**, via :func:`reject_disallowed_decoration_tables` —
+  tables too large to fetch whole (a synapse table, a per-synapse
+  prediction table, a synapse-joined view). The set is the per-datastack
+  YAML's ``decoration_disallow`` plus the datastack's own synapse table,
+  which is always disallowed without being listed.
 
 Membership is deliberately **cache-only**: on a cold cache we skip the
 check rather than pay an extra CAVE round-trip inside every request. An
 unknown name then fails where it always did — at the decoration query
 itself.
+
+The disallow check is cache-only in the same sense for its *implicit*
+entry: the synapse table name comes from CAVE's datastack info as
+already cached by ``cached_datastack_info``. The configured list needs
+no CAVE at all. Because the request-boundary check can run before that
+cache is warm (a pod's first request for a datastack), the same check is
+repeated at the three whole-table readers in ``services/decoration.py``
+and ``services/embeddings/decoration_join.py``, which *do* warm the info
+cache on a miss — they are about to pull whole tables from CAVE, so one
+cached info round-trip is noise there. That second layer also
+covers tables that are attached implicitly (a ``?cells=`` predicate or a
+scatter channel naming ``<table>.<col>``), which never pass through the
+request-boundary list.
 
 Raising `ApiError` from a service module is the established pattern here
 (see `services/embeddings/cells.py`); it keeps the endpoint shells thin.
@@ -27,9 +45,11 @@ Raising `ApiError` from a service module is the established pattern here
 import re
 
 from cachetools.keys import hashkey
+from flask import current_app
 
 from ..errors import ApiError
 from .cache_accessors import get_table_meta_cache
+from .datastack_config import load_datastack_config
 from .keys import is_live
 
 # Each named decoration table costs one CAVE round-trip on a cold cache.
@@ -73,8 +93,102 @@ def validate_decoration_tables(ds: str, mat_version, raw) -> list[str]:
             )
         if name not in tables:
             tables.append(name)
+    reject_disallowed_decoration_tables(ds, tables)
     reject_unknown_decoration_tables(ds, mat_version, tables)
     return tables
+
+
+def cached_synapse_table(ds: str) -> str | None:
+    """The datastack's synapse table per the cached CAVE info, or None.
+
+    Cache-only: reads the ``dcv_datastack_info_cache`` entry that
+    ``cached_datastack_info`` fills (24h TTL) and never calls CAVE. None
+    when the entry is cold, cached as a failure, or names no table.
+    """
+    try:
+        cache = current_app.extensions.get("dcv_datastack_info_cache")
+    except RuntimeError:
+        return None
+    if cache is None:
+        return None
+    hit = cache.get(ds)
+    if hit is None:
+        return None
+    info = hit[0]
+    if not isinstance(info, dict):
+        return None
+    name = info.get("synapse_table")
+    return name if isinstance(name, str) and name else None
+
+
+def _synapse_table_warming(ds: str, client_factory) -> str | None:
+    """:func:`cached_synapse_table`, warming the info cache on a miss.
+
+    Only the whole-table readers pass a `client_factory`: they are about
+    to fetch entire tables from CAVE anyway, so one info round-trip (at
+    most once per datastack per info-cache TTL — failures are cached
+    too) is negligible next to what it can prevent. The request-boundary
+    check passes none and stays cache-only.
+    """
+    name = cached_synapse_table(ds)
+    if name is not None or client_factory is None:
+        return name
+    # Local import: datastack_config imports this module's regex lazily.
+    from .datastack_config import cached_datastack_info
+
+    try:
+        info = cached_datastack_info(ds, client_factory())
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    name = info.get("synapse_table")
+    return name if isinstance(name, str) and name else None
+
+
+def disallowed_decoration_tables(ds: str, *, client_factory=None) -> set[str]:
+    """Names that may not be attached as decorations on `ds`.
+
+    The YAML ``decoration_disallow`` list plus the datastack's synapse
+    table when the info cache knows it (see :func:`cached_synapse_table`;
+    with a `client_factory`, a cold info cache is warmed first).
+    """
+    out = set(load_datastack_config(ds).decoration_disallow)
+    synapse_table = _synapse_table_warming(ds, client_factory)
+    if synapse_table:
+        out.add(synapse_table)
+    return out
+
+
+def reject_disallowed_decoration_tables(
+    ds: str, tables, *, client_factory=None
+) -> None:
+    """Raise ``ApiError(422, "decoration_table_not_allowed")`` if any of
+    `tables` is on the datastack's disallow list. Order-preserving,
+    deduplicated ``details["tables"]``.
+
+    `client_factory` is for the whole-table readers only (see
+    :func:`_synapse_table_warming`); request validation omits it.
+    """
+    names = [t for t in (tables or []) if isinstance(t, str) and t]
+    if not names:
+        return
+    disallowed = disallowed_decoration_tables(ds, client_factory=client_factory)
+    if not disallowed:
+        return
+    hits = list(dict.fromkeys(t for t in names if t in disallowed))
+    if hits:
+        raise ApiError(
+            422,
+            "decoration_table_not_allowed",
+            f"{', '.join(hits)}: too large to attach as a decoration on "
+            f"datastack {ds!r}. It can still be opened in the table browser.",
+            hint=(
+                "Remove the table from the decorations (or from any "
+                "filter that references it); browse it under Tables instead."
+            ),
+            details={"tables": hits},
+        )
 
 
 def reject_unknown_decoration_tables(ds: str, mat_version, tables: list[str]) -> None:

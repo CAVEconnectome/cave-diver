@@ -355,6 +355,37 @@ def put_recipe(
     return stored
 
 
+def recipe_decoration_tables(d: dict) -> list[str]:
+    """Every table a recipe would attach as a decoration when applied.
+
+    Explicit ``decoration_tables`` on each kind (top level, ``explorer:``,
+    ``tables:``) plus the tables named by an *active* ``cells`` predicate,
+    which the plot and explorer paths attach implicitly. Used by the PUT
+    endpoint to hold a save to the datastack's decoration disallow list —
+    a recipe you can save but not apply is worse than a rejected save.
+    Malformed values are skipped here; shape is `_enforce_field_limits`'
+    job.
+    """
+    from .cell_filters import parse_cell_filters
+
+    blocks = [d]
+    for nested in ("explorer", "tables"):
+        if isinstance(d.get(nested), dict):
+            blocks.append(d[nested])
+    out: list[str] = []
+    for block in blocks:
+        tables = block.get("decoration_tables")
+        if isinstance(tables, list):
+            out.extend(t for t in tables if isinstance(t, str))
+        cells = block.get("cells")
+        if isinstance(cells, str):
+            try:
+                out.extend(f.table for f in parse_cell_filters(cells))
+            except ValueError:
+                pass
+    return list(dict.fromkeys(out))
+
+
 def delete_recipe(
     store: DocumentObjectStore, user_id: int, ds: str, recipe_id: str
 ) -> None:

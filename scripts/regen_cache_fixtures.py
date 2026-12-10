@@ -55,8 +55,11 @@ FIXTURE_FETCHED_AT = 1_700_000_000.0
 
 
 def synthesize_num_soma() -> dict:
-    """`_fetch_num_soma_table` output: `{root_id_int: {"num_soma": int,
-    "cell_id"?: str, "pt_position"?: [x, y, z]}}`."""
+    """`_fetch_num_soma_table` output, as the equivalent plain dict:
+    `{root_id_int: {"num_soma": int, "cell_id"?: str, "pt_position"?: [x, y, z]}}`.
+
+    Production caches a columnar `SomaLookup`; the codec writes the same
+    bytes for this dict and decodes to a `SomaLookup` equal to it."""
     return {
         864691135000000001: {
             "num_soma": 1,
@@ -75,7 +78,10 @@ def synthesize_num_soma() -> dict:
 
 
 def synthesize_table() -> dict:
-    """`_fetch_decoration_table` output: `{root_id_int: [record, ...]}`.
+    """`_fetch_decoration_table` output, as the equivalent plain dict:
+    `{root_id_int: [record, ...]}`. Production caches a columnar
+    `DecorationTable`; the codec writes the same bytes for this dict and
+    decodes to a `DecorationTable` equal to it.
 
     Column types span str (cell_type), int (score), float (confidence) and
     bool (a flag). Two shapes the codec has to get right:

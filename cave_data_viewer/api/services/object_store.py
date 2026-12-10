@@ -281,8 +281,8 @@ _KINDS: tuple[str, ...] = (
     # construction in api/__init__.py.
     # Full materialized cell_id ↔ root_id universe for one
     # (datastack, mat_version). A `CellUniverse` dataclass stored as a
-    # zip of three parquet members — two dense dicts of ~low-six-digits
-    # of int→int pairs, single-digit MB total. Immutable per (ds, mv)
+    # zip of three parquet members — two dense columnar int→int maps of
+    # ~low-six-digits of pairs plus positions, single-digit MB total. Immutable per (ds, mv)
     # by construction:
     # materializations are frozen, so this cache effectively never
     # expires while the mat_version is current. First-pod-on-a-new-
@@ -338,6 +338,15 @@ _RETENTION_CLASSES: tuple[str, ...] = ("default", "longlived")
 # v1 was the pickle era. Every kind moved to v2 with the parquet/JSON
 # cutover: the codecs reject pickle bytes outright, so the v1 subtrees
 # are simply never read again and the bucket lifecycle rule sweeps them.
+#
+# The in-memory values of `num_soma` and `table` became columnar objects
+# (`services/columnar_lookup.py`) rather than dicts of records. Not a bump:
+# the codecs write byte-identical objects for equal values and decode the
+# same records (types included) from existing ones —
+# `tests/test_columnar_lookup.py` holds both properties. Likewise
+# `cell_id_universe`, whose three dicts became `IntKeyLookup` maps:
+# `tests/test_cell_universe.py` checks the bytes against a verbatim copy
+# of the old dict encoder and decodes the committed v2 fixture.
 #
 # Invariant: `set(_KINDS) == set(_CACHE_VERSIONS.keys()) ==
 # set(l2_codec.CODECS.keys())`. Enforced in `build_l2_stores`.

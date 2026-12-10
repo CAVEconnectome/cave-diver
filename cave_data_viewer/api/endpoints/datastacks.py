@@ -18,6 +18,7 @@ from ..services.datastack_config import (
     list_configured_datastacks,
     load_datastack_config,
 )
+from ..services.decoration_tables import disallowed_decoration_tables
 from ..services.keys import is_live
 from ..services.timing import timer
 
@@ -182,7 +183,7 @@ def tables(ds: str):
     cache_key = hashkey("tables_and_views", ds, "live" if live_mode else mv_raw)
     hit = cache.get(cache_key)
     if hit is not None:
-        return jsonify(hit[0])
+        return jsonify(_with_decoratable(ds, hit[0], mv_raw))
     try:
         client = request_client_or_401(ds, mv_raw)
     except ApiError:
@@ -285,7 +286,28 @@ def tables(ds: str):
         "effective_mat_version": effective_version,
     }
     cache.set(cache_key, payload)
-    return jsonify(payload)
+    return jsonify(_with_decoratable(ds, payload, mv_raw))
+
+
+def _with_decoratable(ds: str, payload: dict, mv_raw) -> dict:
+    """Copy of a table-list payload with `decoratable` on every item.
+
+    Computed per response rather than stored in the cached payload, so a
+    YAML edit to `decoration_disallow` shows up without waiting out the
+    table-list TTL. False for the datastack's decoration disallow list
+    (tables *and* views) and its synapse table; the SPA hides those from
+    decoration pickers but still lists them for browsing. The synapse
+    table comes from the datastack-info cache; a client is built to warm
+    it only when that cache is cold.
+    """
+    disallowed = disallowed_decoration_tables(
+        ds, client_factory=lambda: request_client_or_401(ds, mv_raw)
+    )
+    items = [
+        {**item, "decoratable": item.get("name") not in disallowed}
+        for item in payload.get("tables") or []
+    ]
+    return {**payload, "tables": items}
 
 
 @bp.route("/<ds>/tours")

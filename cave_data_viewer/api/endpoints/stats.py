@@ -21,6 +21,7 @@ from flask import Blueprint, current_app, jsonify
 
 from ... import __version__
 from ..auth import auth_required
+from ..services.swr import memory_budget
 
 bp = Blueprint("stats", __name__)
 
@@ -140,12 +141,14 @@ def stats():
             else None
         ),
         "caches": caches,
+        # The byte limit shared by every cache above, and how full it is.
+        "cache_memory": memory_budget.stats(),
         "revalidators": revalidators,
         "l2_writer": _safe_stats(extensions.get("dcv_l2_writer")),
         "tickets": tickets,
         # caveclient's own server-metadata registry. Reported as its own key
         # rather than under `caches`: it has its own counter names, and
-        # padding them into the nine-counter cache shape would mean inventing
+        # padding them into the per-cache counter shape would mean inventing
         # zeros for tiers it does not have.
         "cave_metadata_cache": server_metadata_cache_stats(),
     }

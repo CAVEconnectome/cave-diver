@@ -134,11 +134,13 @@ on restart, so under horizontal scaling one scrape describes one worker.
   "version": "2.2.7",
   "uptime_s": 14.9,
   "caches": {
-    "synapse": {"entries": 0, "maxsize": 4096, "hits_l1": 0, "hits_l2": 0,
+    "synapse": {"entries": 0, "maxsize": 4096, "bytes": 0,
+                "budget_evictions": 0, "hits_l1": 0, "hits_l2": 0,
                 "misses": 0, "sets": 0, "l2_writes": 0, "l2_write_drops": 0,
                 "single_flight_waits": 0},
-    "decoration_table_mat": { "...same nine keys..." }
+    "decoration_table_mat": { "...same keys..." }
   },
+  "cache_memory": {"limit_bytes": 1073741824, "used_bytes": 0, "evictions": 0},
   "revalidators": {
     "catalog":    {"in_flight": 0, "submitted": 0, "failed": 0},
     "decoration": {"in_flight": 0, "submitted": 0, "failed": 0}
@@ -149,12 +151,19 @@ on restart, so under horizontal scaling one scrape describes one worker.
 }
 ```
 
-Every cache renders with the same nine keys, whether or not it has an L2
+Every cache renders with the same keys, whether or not it has an L2
 layer (an L1-only cache reports structural zeros) — so a dashboard needs no
 per-cache branching. `caches` is built by sweeping `app.extensions` for
 `dcv_*` entries with a callable `stats()`, plus the four caches the
 decoration service owns as attributes; a new `dcv_*_cache` extension
 appears without touching the endpoint.
+
+`cache_memory` is the byte limit shared by every in-process cache
+(`CDV_CACHE_MEMORY_BUDGET_MB`) and how full it is. `bytes` per cache is an
+estimate (large containers are sampled), biased toward over-counting.
+`budget_evictions` counts entries a cache lost to the shared limit rather
+than to its own entry count; a steadily climbing `cache_memory.evictions`
+with a low L1 hit rate means the budget is smaller than the working set.
 
 What to read:
 

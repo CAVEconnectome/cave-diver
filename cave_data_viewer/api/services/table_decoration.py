@@ -16,6 +16,7 @@ from typing import Any
 
 import pandas as pd
 
+from .columnar_lookup import lookup_records
 from .decoration import TableSnapshot
 
 logger = logging.getLogger(__name__)
@@ -107,10 +108,11 @@ def merge_decoration_columns(
         if snap.status == "unavailable":
             stats[name] = {"rows_matched": 0, "rows_unmatched": len(join_ids)}
             continue
-        # One dict lookup per row, then one list per column — not
-        # `tables x columns x rows` lookups. Same shape as the documented
-        # pattern in services/embeddings/query.py.
-        records = [None if rid is None else snap.rows.get(rid) for rid in join_ids]
+        # One vectorized read for the distinct roots on screen, then one
+        # list per column — not `tables x columns x rows` lookups, and
+        # never a walk of the cached whole-table snapshot.
+        found = lookup_records(snap.rows, {rid for rid in join_ids if rid is not None})
+        records = [None if rid is None else found.get(rid) for rid in join_ids]
         matched = sum(1 for r in records if r is not None)
         # Of the rows that did NOT match, how many failed because this table
         # is not m:1 over their root — i.e. it has several conflicting rows

@@ -153,6 +153,18 @@ references a section in this file.
   → Caching strategy section. SWR ticket-readiness invariants and the
   late-binding closure rule are easy to break;
   `tests/test_revalidation_closure_binding.py` is the lint-style guard.
+- **Any cache that holds a whole CAVE table (soma, decoration, cell-id
+  universe, or a new one)**
+  → Use `services/columnar_lookup.py`; don't write another dict-of-records
+  cache. `DecorationTable` (root → records), `SomaLookup`, or the generic
+  `IntKeyLookup` (int → int / fixed-width vector). The pattern: integer
+  keys, immutable, sorted int64 keys + `np.searchsorted`, an accurate
+  `nbytes`, stored in `SwrCache` / `ImmutableCache` (or layered) so it sits
+  inside the memory budget; no bulk copy into a per-key cache. A dict of
+  records costs ~430 bytes a row against ~20–30 as columns. L2 codecs read
+  and write the columns directly: prove byte-compat or bump the kind's
+  version. `tests/test_columnar_lookup.py` and `tests/test_cell_universe.py`
+  hold verbatim copies of the old logic as oracles.
 - **`services/embeddings/resolver.py`, cell_id↔root_id at any cross-nav**
   → Design rules: Identity boundary. Features stay in cell_id space; only
   the resolver crosses.
@@ -206,8 +218,33 @@ Services in `api/services/` are the orchestration layer: `neuron.py` builds the 
 
 `<config-root>/datastacks/<datastack>.yaml` overrides synapse columns, aggregation rules, position-column prefix, cell-id lookup tables/views, and the cache-namespace alias. Loaded via `services/datastack_config.py`, which searches the repo-root `config/datastacks/` (only when that `config/` exists *and* has a `datastacks/` subdir — in a wheel install the same relative path lands in `site-packages/`) and then `CDV_DATASTACK_CONFIG_DIR`. **Both are read and deep-merged**, later wins per key, nested mappings merge, lists replace — an override states only what it changes. `CDV_ALIGNED_VOLUME_CONFIG_DIR` works identically for `aligned_volumes/`. Both env vars name the leaf YAML directory, not the bundle root. `startup_config_report()` / `require_datastack_config(allow_empty)` report and enforce what discovery found (`CDV_ALLOW_EMPTY_CONFIG`, default false). Adding a new dataset means dropping a YAML in the datastacks directory.
 
+`decoration_disallow` (list of table/view names) blocks *attaching* those
+tables as decorations — a decoration fetches the whole table, and some
+(per-synapse tables, synapse-joined views) are far too large. The
+datastack's synapse table is always disallowed implicitly (name read from
+the datastack-info cache; request validation never adds a CAVE call).
+Enforced once in `services/decoration_tables.py`
+(`reject_disallowed_decoration_tables`): at every request boundary via
+`validate_decoration_tables`, and again at the three whole-table readers
+(`lookup_decorations`, `snapshot_decorations`,
+`get_decoration_table_snapshot`), which also catch implicit attaches
+from `?cells=` predicates and `<table>.<col>` explorer channels. Browsing
+the table stays allowed; `/tables` marks entries `decoratable`. A new
+path that fetches a whole decoration table must go through one of those
+readers or call the check itself.
+
 ### Caching strategy (`api/caches.py` + `services/swr.py`)
 
+- **One memory budget across every L1 cache** (`MemoryBudget` in
+  `services/swr.py`, `CDV_CACHE_MEMORY_BUDGET_MB`, default 1024). Each cache
+  keeps its entry-count bound, but entries range from bytes to hundreds of
+  MB, so the byte limit is what bounds a pod. Over the limit the globally
+  least-recently-used entry is evicted, from whichever cache holds it. L1 is
+  a front for GCS and CAVE, not the store of record. Sizes are estimates
+  (large containers are sampled). Lock order is budget → cache, never the
+  reverse: a cache releases its own lock before calling `enforce`. New
+  caches get this for free by using `SwrCache` / `ImmutableCache` or their
+  layered forms; a raw `LRUCache`/`TTLCache` is outside the budget.
 - Stale-while-revalidate cache keyed by `(ds, mat_version, table)` for decoration data; the API returns stale data immediately + a poll ticket, the SPA polls `/decorations/poll` until fresh.
 - Two ticket-readiness invariants worth remembering: (1) **freshness ≠ readiness** — readiness is a timestamp comparison against *what this request served* (`fetched_at > served_fetched_at`), never `freshness == "fresh"` and never a mint-time watermark; a refresh that lands before the ticket is minted (including one an earlier request started, which `RevalidationExecutor.submit` dedups against) must still count as ready. (2) revalidation closures must default-arg-capture all variables they reference, otherwise the cache reassign in the outer scope poisons every in-flight closure (this is the late-binding bug from phase c).
 - Poll statuses are `ready` / `in_flight` / `expired` (ticket exists, its refresh never landed inside the deadline) / `unknown` (no such ticket on this pod). Poll reads **L1 only** — it must never turn into a synchronous GCS read — and tickets store a per-root digest of what was served, not the served rows. The SPA polls on a capped backoff and, on any non-`ready` terminal state, marks the bundle `decoration_status: "stale"` *without* invalidating; invalidating there is an amplification loop.

@@ -132,6 +132,7 @@ otherwise consumes a worker thread indefinitely.
 | `CDV_GCS_RETRY_DEADLINE_SECONDS` | float (seconds) | `30` | Total wall-clock budget for a GCS call's retries. Also read directly by `services/blob_store.py`. Keeps a flapping bucket from turning one cache read into a multi-minute stall. |
 | `CDV_MAX_CONTENT_LENGTH_BYTES` | int (bytes) | `16777216` (16 MiB) | Request-body ceiling, wired into Flask's `MAX_CONTENT_LENGTH`. Every POST body in this API is a list of ids or a small filter spec; a 10k-id lasso is ~200 KB, so this is orders of magnitude above any legitimate one and stops an unbounded upload from being buffered into a worker thread. |
 | `CDV_MAX_PARTNERS` | int | `20000` | Per-direction partner ceiling on `/connectivity`. A hub cell's long tail is almost all one-synapse partners nobody scrolls to, and each one costs a decoration lookup and a wire record. See `services/neuron.py::_apply_partner_cap`. |
+| `CDV_CACHE_MEMORY_BUDGET_MB` | int (MB) | `1024` | Byte limit shared by every in-process (L1) cache; `0` = unlimited. The caches are otherwise bounded only by entry count, and entries range from bytes to hundreds of MB. Over the limit, the least-recently-used entry across all caches is evicted, which costs a re-read from GCS or CAVE, never data. Set it well below the pod's memory limit: the process needs about 200 MB besides the caches, plus room for requests in flight. Usage is visible under `cache_memory` in `/stats`. |
 
 ## Cache TTLs
 

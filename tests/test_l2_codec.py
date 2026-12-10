@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -71,10 +72,16 @@ def _fixture_path(version: str, kind: str) -> Path:
 
 
 def _check_num_soma_shape(value: Any) -> None:
-    """`_fetch_num_soma_table` returns `dict[int, dict]`. The inner
-    dict always has `num_soma`; `cell_id` and `pt_position` are
-    optional (only on single-nucleus roots)."""
-    assert isinstance(value, dict), f"num_soma fixture must be dict, got {type(value).__name__}"
+    """`_fetch_num_soma_table` returns a `SomaLookup` — a read-only
+    `Mapping[int, dict]`. The inner dict always has `num_soma`;
+    `cell_id` and `pt_position` are optional (only on single-nucleus
+    roots)."""
+    from cave_data_viewer.api.services.columnar_lookup import SomaLookup
+
+    assert isinstance(value, SomaLookup), (
+        f"num_soma fixture must decode to a SomaLookup, got {type(value).__name__}"
+    )
+    assert isinstance(value, Mapping)
     for rid, rec in value.items():
         assert isinstance(rid, int), f"num_soma key must be int (got {type(rid).__name__} {rid!r})"
         assert isinstance(rec, dict), f"num_soma value must be dict (got {type(rec).__name__})"
@@ -90,7 +97,8 @@ def _check_num_soma_shape(value: Any) -> None:
 
 
 def _check_table_shape(value: Any) -> None:
-    """`_fetch_decoration_table` returns `dict[int, list[dict[str, Any]]]` —
+    """`_fetch_decoration_table` returns a `DecorationTable` — a read-only
+    `Mapping[int, list[dict[str, Any]]]` —
     EVERY row the table carries for a root, not just the m:1 survivors, so
     a table that is not m:1 onto cells can be disclosed instead of
     collapsing silently to blanks.
@@ -99,7 +107,11 @@ def _check_table_shape(value: Any) -> None:
     not reappear as a null. And a root may legitimately carry more than
     one record — a wide, root-keyed encoding would drop all but one, which
     is why this kind uses the long layout."""
-    assert isinstance(value, dict), f"table fixture must be dict, got {type(value).__name__}"
+    from cave_data_viewer.api.services.columnar_lookup import DecorationTable
+
+    assert isinstance(value, DecorationTable), (
+        f"table fixture must decode to a DecorationTable, got {type(value).__name__}"
+    )
     for rid, records in value.items():
         assert isinstance(rid, int), f"table key must be int (got {type(rid).__name__})"
         assert isinstance(records, list), (
@@ -179,9 +191,10 @@ def _check_unique_values_shape(value: Any) -> None:
 
 
 def _check_cell_id_universe_shape(value: Any) -> None:
-    """`CellUniverse` dataclass — three dict-valued attributes, all
-    int-keyed, all able to hold explicit `None` values."""
+    """`CellUniverse` dataclass — three int-keyed `IntKeyLookup` maps,
+    all able to hold explicit `None` values."""
     from cave_data_viewer.api.services.cell_id import CellUniverse
+    from cave_data_viewer.api.services.columnar_lookup import IntKeyLookup
     assert isinstance(value, CellUniverse), (
         f"cell_id_universe fixture must be CellUniverse, got {type(value).__name__}"
     )
@@ -191,8 +204,8 @@ def _check_cell_id_universe_shape(value: Any) -> None:
             "to decode on the new shape"
         )
         sub = getattr(value, attr)
-        assert isinstance(sub, dict), (
-            f"CellUniverse.{attr} must be dict (got {type(sub).__name__})"
+        assert isinstance(sub, IntKeyLookup), (
+            f"CellUniverse.{attr} must be IntKeyLookup (got {type(sub).__name__})"
         )
         for k in sub:
             assert isinstance(k, int), (
