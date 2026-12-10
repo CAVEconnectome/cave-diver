@@ -178,6 +178,15 @@ references a section in this file.
 - **`services/neuron.py`, connectivity metric columns**
   → Design rules: Connectivity metric conventions. In/out primitives;
   "net" = sum.
+- **`Dockerfile` env/start command, the memory budget, `decoration_disallow`,
+  the release procedure, or anything an operator sets**
+  → Update `docs/deploying.md` in the same change. It is the operator
+  checklist for turning the service on; `tests/test_deploying_doc.py` fails
+  when it names a `CDV_*` variable or datastack key the code no longer has,
+  but it cannot see the Helm chart or Terraform module, so chart/module
+  changes that alter a step need the page edited by hand. Re-measure and
+  update its sizing table when a release changes how tables are cached or
+  fetched.
 - **`config/datastacks/*.yaml`**
   → Per-datastack YAML config section. `uv run cdv-check-config` validates.
 - **Recipe schema (any field on either kind)**
