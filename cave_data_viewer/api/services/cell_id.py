@@ -69,6 +69,7 @@ from typing import Iterable
 import numpy as np
 from cachetools import TTLCache
 
+from ..errors import ApiError
 from .columnar_lookup import IntKeyLookup, RowIndex
 from .keys import is_live
 from .query_runner import run_query
@@ -92,10 +93,26 @@ def _lookup_query_factory(client, name: str, kind: str, **filters):
     filters (e.g. ``id=[...]``) pass through to the factory call.
     """
     if kind == "view":
-        return client.materialize.views[name](**filters)
-    if kind == "table":
-        return client.materialize.tables[name](**filters)
-    raise ValueError(f"unknown cell_id lookup kind: {kind!r}")
+        accessor = client.materialize.views
+    elif kind == "table":
+        accessor = client.materialize.tables
+    else:
+        raise ValueError(f"unknown cell_id lookup kind: {kind!r}")
+    try:
+        factory = accessor[name]
+    except (AttributeError, KeyError) as exc:
+        # caveclient's accessors resolve a name with getattr, so a resource
+        # the datastack does not have surfaces as a bare AttributeError,
+        # which the endpoint would report as "CAVE request failed". It is a
+        # config error, not an upstream one: say which name is wrong.
+        raise ApiError(
+            500,
+            "cell_id_lookup_misconfigured",
+            f"The cell-id lookup {kind} {name!r} does not exist in this datastack.",
+            hint="Fix cell_id_lookup.name (and kind) in the datastack config.",
+            details={"kind": kind, "name": name},
+        ) from exc
+    return factory(**filters)
 
 
 # ----- caches -----------------------------------------------------------------

@@ -31,7 +31,7 @@ live_mode: true
 # `kind`).
 cell_id_lookup:
   kind: view                                          # or "table"
-  name: nucleus_detection_lookup_v1
+  name: nucleus_alternative_lookup
 root_id_lookup_main_table: nucleus_detection_v0
 root_id_lookup_alt_tables:
   - nucleus_alternative_points
