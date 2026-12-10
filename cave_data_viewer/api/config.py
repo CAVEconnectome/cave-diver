@@ -68,6 +68,16 @@ _DEFAULTS = {
     # natively, so production deployments often don't need to set this —
     # it's primarily a local-dev / CI nicety.
     "GCS_CACHE_PROJECT": None,
+    # Bucket for per-user files (today: personal recipes). Deliberately a
+    # separate setting from the cache bucket: a cache is disposable and its
+    # bucket carries delete-after-N-days lifecycle rules, while these are
+    # the only copy of something a user made. Unset → no server-side store;
+    # the SPA keeps personal recipes in localStorage only. It may name the
+    # same bucket as the cache if an operator really wants one bucket.
+    "GCS_USERDATA_BUCKET": None,
+    # Object-name prefix inside the userdata bucket. Layout below it is
+    # `<user_id>/<datastack>/<id>.yaml`.
+    "GCS_USERDATA_PREFIX": "userdata/",
     # TTL for the longlived-versions marker-file cache (per-pod). 5 minutes
     # is fast enough that an operator marking a new public release sees
     # service-wide effect quickly, and slow enough that the GCS read load

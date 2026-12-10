@@ -8,7 +8,7 @@ user is assembled from three layers:
 2. **Dataset recipes** under
    `<CDV_CONTENT_BASE_URI>/recipes/<datastack>/`. These are operator-managed
    content that can change without an application or Helm deployment.
-3. **Personal recipes** under the authenticated user's GCS userdata prefix.
+3. **Personal recipes** under the authenticated user's prefix in the userdata bucket (`CDV_GCS_USERDATA_BUCKET`, separate from the cache bucket).
    The existing browser-local/write-through flow owns this layer.
 
 The backend merges layers 1 and 2 behind `GET
