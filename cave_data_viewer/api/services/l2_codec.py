@@ -43,6 +43,7 @@ from typing import Any, Protocol
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
@@ -198,30 +199,6 @@ def multi_records_to_table(
         for record in records:
             pairs.append((key, record))
     return _pairs_to_table(pairs, key_name=key_name)
-
-
-def table_to_multi_records(
-    table: pa.Table, *, key_name: str = "root_id"
-) -> dict[int, list[dict[str, Any]]]:
-    """Inverse of :func:`multi_records_to_table`.
-
-    Row order within a key is preserved, which matters only for
-    reproducibility — no consumer treats the first row as privileged.
-    """
-    if key_name not in table.column_names:
-        raise CodecError(f"records payload is missing the {key_name!r} column")
-    meta = table.schema.metadata or {}
-    json_columns = set(json.loads((meta.get(_JSON_COLUMNS_KEY) or b"[]").decode()))
-    out: dict[int, list[dict[str, Any]]] = {}
-    for row in table.to_pylist():
-        key = row.get(key_name)
-        record: dict[str, Any] = {}
-        for column, value in row.items():
-            if column == key_name or value is None:
-                continue
-            record[column] = json.loads(value) if column in json_columns else value
-        out.setdefault(int(key), []).append(record)
-    return out
 
 
 def _pairs_to_table(
@@ -405,26 +382,275 @@ class ParquetRecordsCodec:
         return table_to_records(table), _fetched_at_from(table)
 
 
-class ParquetMultiRecordsCodec:
-    """`{root_id: [record, ...]}` decoration snapshots.
+class DecorationTableCodec:
+    """``table`` kind: a :class:`~.columnar_lookup.DecorationTable`
+    (``{root_id: [record, ...]}``).
 
     Written LONG — one row per source record, root id repeated — because
     the snapshot deliberately keeps every row CAVE returned for a root.
     Collapsing to one row per root here would re-introduce exactly the
     silent data loss the list shape exists to prevent.
+
+    **On-disk layout is unchanged** from when the cached value was a dict
+    of record lists (``_CACHE_VERSIONS["table"] == "v3"``): rows grouped
+    by root in first-appearance order, columns in first-seen order, types
+    inferred from the same boxed Python values, null meaning "absent",
+    ``cdv_json_columns`` for anything Arrow cannot type. The encoder gets
+    there from the columns directly — no per-row dicts — and the decoder
+    builds the columnar object straight from the Arrow columns. Equal
+    values encode to identical bytes either way (a test holds that), so
+    entries written before and after this change are interchangeable and
+    no version bump is needed.
+
+    A plain ``dict`` is still accepted for encoding (fixture synthesis,
+    tests); it takes the old records path and produces the same bytes.
     """
 
     extension = ".parquet"
     content_type = PARQUET_CONTENT_TYPE
 
     def encode(self, value: Any, fetched_at: float) -> bytes:
-        if not isinstance(value, dict):
-            raise CodecError(f"expected a dict, got {type(value).__name__}")
-        return _table_to_bytes(multi_records_to_table(value), fetched_at=fetched_at)
+        from .columnar_lookup import DecorationTable
 
-    def decode(self, data: bytes) -> tuple[dict[int, list[dict[str, Any]]], float]:
+        if isinstance(value, DecorationTable):
+            table = _decoration_table_to_arrow(value)
+        elif isinstance(value, dict):
+            table = multi_records_to_table(value)
+        else:
+            raise CodecError(
+                f"expected a DecorationTable, got {type(value).__name__}"
+            )
+        return _table_to_bytes(table, fetched_at=fetched_at)
+
+    def decode(self, data: bytes) -> tuple[Any, float]:
         table = _bytes_to_table(data)
-        return table_to_multi_records(table), _fetched_at_from(table)
+        return _decoration_table_from_arrow(table), _fetched_at_from(table)
+
+
+class SomaLookupCodec:
+    """``num_soma`` kind: a :class:`~.columnar_lookup.SomaLookup`.
+
+    Wide, one row per root: ``root_id``, ``num_soma``, then ``cell_id``
+    (string) and ``pt_position`` (list<double>) where any root has them,
+    null meaning "absent". This is byte-for-byte the layout the old
+    records encoder wrote for the dict-of-records value
+    (``_CACHE_VERSIONS["num_soma"] == "v2"``), so no version bump: the
+    encoder builds the same Arrow arrays from the columns, and the decoder
+    reads them straight back into arrays.
+    """
+
+    extension = ".parquet"
+    content_type = PARQUET_CONTENT_TYPE
+
+    def encode(self, value: Any, fetched_at: float) -> bytes:
+        from .columnar_lookup import SomaLookup
+
+        if isinstance(value, SomaLookup):
+            table = _soma_to_arrow(value)
+        elif isinstance(value, dict):
+            table = records_to_table(value)
+        else:
+            raise CodecError(f"expected a SomaLookup, got {type(value).__name__}")
+        return _table_to_bytes(table, fetched_at=fetched_at)
+
+    def decode(self, data: bytes) -> tuple[Any, float]:
+        table = _bytes_to_table(data)
+        return _soma_from_arrow(table), _fetched_at_from(table)
+
+
+# ---------------------------------------------------------------------------
+# Columnar lookups <-> Arrow
+# ---------------------------------------------------------------------------
+
+
+def _json_columns_of(table: pa.Table) -> set[str]:
+    meta = table.schema.metadata or {}
+    return set(json.loads((meta.get(_JSON_COLUMNS_KEY) or b"[]").decode()))
+
+
+def _decoration_table_to_arrow(value) -> pa.Table:
+    """Same table `multi_records_to_table` builds for the equivalent dict.
+
+    Per column, the array is inferred from the same list of boxed Python
+    values the records held (`None` where absent), so Arrow picks the
+    same type; a column holding an explicit `None` or a mix Arrow cannot
+    type falls back to JSON, as before.
+    """
+    keys, columns = value.grouped_columns()
+    arrays: list[pa.Array] = [pa.array(keys, type=pa.int64())]
+    names: list[str] = ["root_id"]
+    json_columns: list[str] = []
+    for name, values, present in columns:
+        if name == "root_id":
+            raise CodecError(f"record column {name!r} collides with the key column")
+        raw = [v if p else None for v, p in zip(values, present)]
+        array: pa.Array | None = None
+        if not any(p and v is None for v, p in zip(values, present)):
+            try:
+                array = pa.array(raw)
+            except (
+                pa.ArrowInvalid,
+                pa.ArrowTypeError,
+                pa.ArrowNotImplementedError,
+            ):
+                array = None
+        if array is None:
+            array = pa.array(
+                [
+                    json.dumps(v, default=_json_default) if p else None
+                    for v, p in zip(values, present)
+                ],
+                type=pa.string(),
+            )
+            json_columns.append(name)
+        arrays.append(array)
+        names.append(name)
+    table = pa.Table.from_arrays(arrays, names=names)
+    return table.replace_schema_metadata(
+        {_JSON_COLUMNS_KEY: json.dumps(json_columns).encode("utf-8")}
+    )
+
+
+def _arrow_column(name: str, chunked: pa.ChunkedArray, *, is_json: bool):
+    """One Arrow column -> a `Column` whose boxed values equal what
+    ``to_pylist`` gives (which is what the old records decoder kept)."""
+    from .columnar_lookup import Column
+
+    arr = chunked.combine_chunks()
+    present = arr.is_valid().to_numpy(zero_copy_only=False)
+    typ = arr.type
+    if is_json:
+        values = [None if v is None else json.loads(v) for v in arr.to_pylist()]
+        return Column.objects(name, values, present)
+    if pa.types.is_string(typ) or pa.types.is_large_string(typ):
+        encoded = pc.dictionary_encode(arr)
+        codes = pc.fill_null(encoded.indices, -1).to_numpy(zero_copy_only=False)
+        categories = np.asarray(encoded.dictionary.to_pylist(), dtype=object)
+        if len(categories) == 0:
+            categories = np.asarray([""], dtype=object)
+        return Column.categorical(name, codes, categories, present)
+    if pa.types.is_integer(typ):
+        data = pc.fill_null(arr, 0).to_numpy(zero_copy_only=False)
+        return Column.numeric(name, data, present)
+    if typ in (pa.float32(), pa.float64()):
+        data = pc.fill_null(arr, 0.0).to_numpy(zero_copy_only=False)
+        return Column.numeric(name, data, present)
+    if pa.types.is_boolean(typ):
+        data = pc.fill_null(arr, False).to_numpy(zero_copy_only=False)
+        return Column.numeric(name, data, present)
+    return Column.objects(name, arr.to_pylist(), present)
+
+
+def _decoration_table_from_arrow(table: pa.Table):
+    from .columnar_lookup import DecorationTable
+
+    if "root_id" not in table.column_names:
+        raise CodecError("records payload is missing the 'root_id' column")
+    key_col = table.column("root_id")
+    if key_col.null_count:
+        raise CodecError("records payload has a null root_id")
+    keys = key_col.to_numpy().astype(np.int64, copy=False)
+    json_columns = _json_columns_of(table)
+    columns = [
+        _arrow_column(name, table.column(name), is_json=name in json_columns)
+        for name in table.column_names
+        if name != "root_id"
+    ]
+    return DecorationTable.from_columns(keys, columns)
+
+
+_SOMA_COLUMNS = ("root_id", "num_soma", "cell_id", "pt_position")
+
+
+def _soma_to_arrow(value) -> pa.Table:
+    """Same table `records_to_table` builds for the equivalent dict."""
+    a = value.arrays()
+    arrays: list[pa.Array] = [pa.array(a["root_id"], type=pa.int64())]
+    names: list[str] = ["root_id"]
+    if len(a["root_id"]):
+        arrays.append(pa.array(a["num_soma"].astype(np.int64), type=pa.int64()))
+        names.append("num_soma")
+    has_cell = a["has_cell"]
+    if has_cell.any():
+        ids = pa.array(a["cell_id"], type=pa.int64(), mask=~has_cell)
+        arrays.append(pc.cast(ids, pa.string()))
+        names.append("cell_id")
+    has_pos = a["has_pos"]
+    if has_pos.any():
+        lengths = np.where(has_pos, 3, 0).astype(np.int32)
+        offsets = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
+        flat = a["pos"][has_pos].reshape(-1)
+        arrays.append(
+            pa.ListArray.from_arrays(
+                pa.array(offsets, type=pa.int32()),
+                pa.array(flat, type=pa.float64()),
+                mask=pa.array(~has_pos),
+            )
+        )
+        names.append("pt_position")
+    table = pa.Table.from_arrays(arrays, names=names)
+    return table.replace_schema_metadata(
+        {_JSON_COLUMNS_KEY: json.dumps([]).encode("utf-8")}
+    )
+
+
+def _soma_from_arrow(table: pa.Table):
+    from .columnar_lookup import SomaLookup
+
+    names = table.column_names
+    unexpected = [c for c in names if c not in _SOMA_COLUMNS]
+    if unexpected or "root_id" not in names or _json_columns_of(table):
+        raise CodecError(
+            f"num_soma payload has an unexpected layout: columns {names}"
+        )
+    n = table.num_rows
+    if table.column("root_id").null_count:
+        raise CodecError("num_soma payload has a null root_id")
+    roots = table.column("root_id").to_numpy().astype(np.int64, copy=False)
+    if n == 0:
+        return SomaLookup.empty()
+    if "num_soma" not in names or table.column("num_soma").null_count:
+        raise CodecError("num_soma payload is missing num_soma values")
+    counts = table.column("num_soma").to_numpy().astype(np.int64, copy=False)
+
+    cell_ids = np.zeros(n, dtype=np.int64)
+    has_cell = np.zeros(n, dtype=bool)
+    if "cell_id" in names:
+        col = table.column("cell_id").combine_chunks()
+        has_cell = col.is_valid().to_numpy(zero_copy_only=False)
+        try:
+            as_int = pc.cast(col, pa.int64())
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+            raise CodecError(f"num_soma cell_id is not an integer string: {exc}") from exc
+        cell_ids = pc.fill_null(as_int, 0).to_numpy(zero_copy_only=False)
+
+    pos = np.zeros((n, 3), dtype=np.float64)
+    has_pos = np.zeros(n, dtype=bool)
+    if "pt_position" in names:
+        col = table.column("pt_position").combine_chunks()
+        if not pa.types.is_list(col.type) and not pa.types.is_large_list(col.type):
+            raise CodecError(f"num_soma pt_position has type {col.type}")
+        has_pos = col.is_valid().to_numpy(zero_copy_only=False)
+        lengths = pc.fill_null(pc.list_value_length(col), 0).to_numpy(
+            zero_copy_only=False
+        )
+        if (lengths[has_pos] != 3).any():
+            raise CodecError("num_soma pt_position entries must have 3 values")
+        flat = pc.list_flatten(col)
+        if flat.null_count:
+            raise CodecError("num_soma pt_position has a null coordinate")
+        pos[has_pos] = (
+            flat.to_numpy(zero_copy_only=False).astype(np.float64).reshape(-1, 3)
+        )
+
+    if len(roots) > 1:
+        order = np.argsort(roots, kind="stable")
+        roots, counts = roots[order], counts[order]
+        cell_ids, has_cell = cell_ids[order], has_cell[order]
+        pos, has_pos = pos[order], has_pos[order]
+        if (np.diff(roots) == 0).any():
+            raise CodecError("num_soma payload repeats a root_id")
+    return SomaLookup(roots, counts, cell_ids, has_cell, pos, has_pos)
 
 
 class JsonCodec:
@@ -460,7 +686,8 @@ class JsonCodec:
 
 
 class CellUniverseCodec:
-    """`services.cell_id.CellUniverse` — three int-keyed dicts.
+    """`services.cell_id.CellUniverse` — three columnar int-keyed maps
+    (:class:`~.columnar_lookup.IntKeyLookup`).
 
     Stored as a zip of three parquet members rather than one joined
     table: ``root_to_cell`` is *not* the inverse of ``cell_to_root``
@@ -473,6 +700,13 @@ class CellUniverseCodec:
     cell" — so each parquet uses a nullable value column, and
     ``cell_to_pos`` carries an explicit ``has_pos`` flag so a ``None``
     position never gets confused with a NaN coordinate.
+
+    **On-disk layout is unchanged** from when the maps were dicts
+    (``_CACHE_VERSIONS["cell_id_universe"] == "v2"``): rows in the map's
+    iteration order (first appearance), null where a value is ``None``.
+    The encoder writes the arrays directly and the decoder reads them
+    straight back into arrays; equal universes encode to identical bytes
+    either way (``tests/test_cell_universe.py`` holds that), so no bump.
     """
 
     extension = ".zip"
@@ -488,8 +722,8 @@ class CellUniverseCodec:
             raise CodecError(
                 f"expected a CellUniverse, got {type(value).__name__}"
             )
-        cell_to_root = _int_map_table(value.cell_to_root, "cell_id", "root_id")
-        root_to_cell = _int_map_table(value.root_to_cell, "root_id", "cell_id")
+        cell_to_root = _int_lookup_table(value.cell_to_root, "cell_id", "root_id")
+        root_to_cell = _int_lookup_table(value.root_to_cell, "root_id", "cell_id")
         pos = _positions_table(value.cell_to_pos)
         return _zip_bytes({
             "meta.json": _dumps(
@@ -510,12 +744,12 @@ class CellUniverseCodec:
                 f"unexpected cell_id_universe format {meta.get('format')!r}"
             )
         universe = CellUniverse(
-            cell_to_root=_table_to_int_map(
+            cell_to_root=_table_to_int_lookup(
                 _bytes_to_table(members["cell_to_root.parquet"]),
                 "cell_id",
                 "root_id",
             ),
-            root_to_cell=_table_to_int_map(
+            root_to_cell=_table_to_int_lookup(
                 _bytes_to_table(members["root_to_cell.parquet"]),
                 "root_id",
                 "cell_id",
@@ -615,74 +849,71 @@ class SpatialFeaturesCodec:
 # ---------------------------------------------------------------------------
 
 
-def _int_map_table(mapping: dict[int, int | None], key: str, val: str) -> pa.Table:
-    keys = [int(k) for k in mapping]
-    values = [None if v is None else int(v) for v in mapping.values()]
+def _int_lookup_table(lookup, key: str, val: str) -> pa.Table:
+    """An int->int :class:`IntKeyLookup` as ``(key, val)`` columns in
+    iteration order, ``val`` null where the map holds ``None``."""
+    keys, values, present = lookup.ordered_arrays()
     return pa.Table.from_arrays(
-        [pa.array(keys, type=pa.int64()), pa.array(values, type=pa.int64())],
+        [
+            pa.array(keys, type=pa.int64()),
+            pa.array(values.astype(np.int64, copy=False), mask=~present,
+                     type=pa.int64()),
+        ],
         names=[key, val],
     )
 
 
-def _table_to_int_map(table: pa.Table, key: str, val: str) -> dict[int, int | None]:
+def _non_null(column: pa.ChunkedArray, fill) -> tuple[np.ndarray, np.ndarray]:
+    """``(values with nulls filled, present mask)`` for an Arrow column."""
+    present = column.is_valid().to_numpy(zero_copy_only=False)
+    values = pc.fill_null(column, fill).to_numpy()
+    return values, np.asarray(present, dtype=bool)
+
+
+def _table_to_int_lookup(table: pa.Table, key: str, val: str):
+    from .columnar_lookup import IntKeyLookup
+
     if key not in table.column_names or val not in table.column_names:
         raise CodecError(f"int-map payload is missing {key!r}/{val!r} columns")
-    keys = table.column(key).to_pylist()
-    values = table.column(val).to_pylist()
-    return {int(k): (None if v is None else int(v)) for k, v in zip(keys, values)}
+    if table.column(key).null_count:
+        raise CodecError(f"int-map payload has a null {key!r}")
+    keys = table.column(key).to_numpy().astype(np.int64, copy=False)
+    values, present = _non_null(table.column(val), 0)
+    return IntKeyLookup.from_rows(keys, values.astype(np.int64, copy=False), present)
 
 
-def _positions_table(
-    mapping: dict[int, tuple[float, float, float] | None],
-) -> pa.Table:
-    keys: list[int] = []
-    has_pos: list[bool] = []
-    xs: list[float | None] = []
-    ys: list[float | None] = []
-    zs: list[float | None] = []
-    for cell_id, pos in mapping.items():
-        keys.append(int(cell_id))
-        if pos is None:
-            has_pos.append(False)
-            xs.append(None)
-            ys.append(None)
-            zs.append(None)
-            continue
-        has_pos.append(True)
-        xs.append(float(pos[0]))
-        ys.append(float(pos[1]))
-        zs.append(float(pos[2]))
+def _positions_table(lookup) -> pa.Table:
+    """``cell_to_pos`` as ``cell_id, has_pos, pos_x, pos_y, pos_z`` in
+    iteration order; coordinates null where there is no position."""
+    keys, values, present = lookup.ordered_arrays()
+    if values.ndim != 2:  # an all-None map built from a plain dict
+        values = np.zeros((len(keys), 3), dtype=np.float64)
+    absent = ~present
     return pa.Table.from_arrays(
         [
             pa.array(keys, type=pa.int64()),
-            pa.array(has_pos, type=pa.bool_()),
-            pa.array(xs, type=pa.float64()),
-            pa.array(ys, type=pa.float64()),
-            pa.array(zs, type=pa.float64()),
+            pa.array(present, type=pa.bool_()),
+            pa.array(values[:, 0], mask=absent, type=pa.float64()),
+            pa.array(values[:, 1], mask=absent, type=pa.float64()),
+            pa.array(values[:, 2], mask=absent, type=pa.float64()),
         ],
         names=["cell_id", "has_pos", "pos_x", "pos_y", "pos_z"],
     )
 
 
-def _table_to_positions(
-    table: pa.Table,
-) -> dict[int, tuple[float, float, float] | None]:
+def _table_to_positions(table: pa.Table):
+    from .columnar_lookup import IntKeyLookup
+
     required = ("cell_id", "has_pos", "pos_x", "pos_y", "pos_z")
     missing = [c for c in required if c not in table.column_names]
     if missing:
         raise CodecError(f"positions payload is missing columns: {missing}")
-    cols = {c: table.column(c).to_pylist() for c in required}
-    out: dict[int, tuple[float, float, float] | None] = {}
-    for i, cell_id in enumerate(cols["cell_id"]):
-        if not cols["has_pos"][i]:
-            out[int(cell_id)] = None
-            continue
-        out[int(cell_id)] = (
-            float(cols["pos_x"][i]),
-            float(cols["pos_y"][i]),
-            float(cols["pos_z"][i]),
-        )
-    return out
+    keys = table.column("cell_id").to_numpy().astype(np.int64, copy=False)
+    has_pos, _ = _non_null(table.column("has_pos"), False)
+    coords = np.column_stack(
+        [_non_null(table.column(c), 0.0)[0] for c in ("pos_x", "pos_y", "pos_z")]
+    ).astype(np.float64, copy=False) if len(keys) else np.zeros((0, 3))
+    return IntKeyLookup.from_rows(keys, coords, has_pos.astype(bool))
 
 
 def _transpose(
@@ -714,8 +945,8 @@ def _untranspose(
 # ---------------------------------------------------------------------------
 
 CODECS: dict[str, Codec] = {
-    "num_soma": ParquetRecordsCodec(),
-    "table": ParquetMultiRecordsCodec(),
+    "num_soma": SomaLookupCodec(),
+    "table": DecorationTableCodec(),
     "synapse": ParquetFrameCodec(),
     "spatial_features": SpatialFeaturesCodec(),
     "unique_values": JsonCodec(),

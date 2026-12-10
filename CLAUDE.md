@@ -153,6 +153,18 @@ references a section in this file.
   → Caching strategy section. SWR ticket-readiness invariants and the
   late-binding closure rule are easy to break;
   `tests/test_revalidation_closure_binding.py` is the lint-style guard.
+- **Any cache that holds a whole CAVE table (soma, decoration, cell-id
+  universe, or a new one)**
+  → Use `services/columnar_lookup.py`; don't write another dict-of-records
+  cache. `DecorationTable` (root → records), `SomaLookup`, or the generic
+  `IntKeyLookup` (int → int / fixed-width vector). The pattern: integer
+  keys, immutable, sorted int64 keys + `np.searchsorted`, an accurate
+  `nbytes`, stored in `SwrCache` / `ImmutableCache` (or layered) so it sits
+  inside the memory budget; no bulk copy into a per-key cache. A dict of
+  records costs ~430 bytes a row against ~20–30 as columns. L2 codecs read
+  and write the columns directly: prove byte-compat or bump the kind's
+  version. `tests/test_columnar_lookup.py` and `tests/test_cell_universe.py`
+  hold verbatim copies of the old logic as oracles.
 - **`services/embeddings/resolver.py`, cell_id↔root_id at any cross-nav**
   → Design rules: Identity boundary. Features stay in cell_id space; only
   the resolver crosses.

@@ -19,6 +19,7 @@ from ..services.datastack_config import (
     latest_valid_mat_version,
 )
 from ..services.cell_filters import apply_cell_filters, parse_cell_filters
+from ..services.columnar_lookup import lookup_records
 from ..services.decoration import mint_table_ticket, snapshot_decorations
 from ..services.decoration_tables import validate_decoration_tables
 from ..services.keys import is_live
@@ -475,11 +476,15 @@ def rows(ds: str, table: str):
             # Only the stale tables' values need to be in `served`:
             # `mint_ticket` digests the poll-visible projection, which is
             # scoped to exactly those prefixes.
+            stale_records = {
+                name: lookup_records(snapshots[name].rows, distinct_roots)
+                for name in stale_served_at
+            }
             served: dict[int, dict] = {}
             for rid in distinct_roots:
                 record: dict = {}
                 for name in stale_served_at:
-                    for col, value in (snapshots[name].rows.get(rid) or {}).items():
+                    for col, value in (stale_records[name].get(rid) or {}).items():
                         record[f"{name}.{col}"] = value
                 served[rid] = record
             ticket_id = mint_table_ticket(

@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
+from ..columnar_lookup import lookup_columns, lookup_values
 from .decoration_join import get_decoration_table_snapshot
 from .loader import SOURCE_DS_COLUMN, load_feature_table_frame
 from .manifest import FeatureTableSpec
@@ -205,27 +206,17 @@ class FeatureTableQuery:
             )
             if not snapshot:
                 continue
-            # Resolve each row's decoration record ONCE, then fill each
-            # column from it. The previous shape was
-            # `tables × columns × rows` dict lookups — on a 94k-cell
-            # explorer frame with a 10-column decoration table that is
-            # ~1M dict lookups per request, for 94k rows of actual data.
+            # One vectorized column read per decoration column, against
+            # the cached columnar snapshot: no per-cell record dict, and
+            # no walk of the whole table to find its columns (they are
+            # precomputed). On a 94k-cell explorer frame the old
+            # per-row record build was the dominant cost.
             #
             # `pt_position` is the partner-side scaffolding for spatial
             # features; the explorer never renders it, so drop it before
             # materializing.
-            rows: list[dict | None] = [
-                None if rid is None else snapshot.get(int(rid))
-                for rid in resolved_root_ids
-            ]
-            all_cols: list[str] = []
-            seen: set[str] = set()
-            for row in snapshot.values():
-                for col in row:
-                    if col not in seen:
-                        seen.add(col)
-                        all_cols.append(col)
-            for col in all_cols:
+            roots = [None if rid is None else int(rid) for rid in resolved_root_ids]
+            for col in lookup_columns(snapshot):
                 if col == "pt_position":
                     continue
                 # Assigned as a plain list, exactly as before, so pandas'
@@ -233,7 +224,5 @@ class FeatureTableQuery:
                 # sparse, object for strings) is unchanged. A pivot-and-
                 # reindex would coerce dense ints to floats on any column
                 # with a gap.
-                df[f"{table}.{col}"] = [
-                    None if row is None else row.get(col) for row in rows
-                ]
+                df[f"{table}.{col}"] = lookup_values(snapshot, roots, col)
         return df

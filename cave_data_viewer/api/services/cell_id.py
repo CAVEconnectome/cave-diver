@@ -30,11 +30,13 @@ cell_id we haven't seen yet, even though the universe itself never
 changes within a mat_version. So:
 
 - **Materialized forward (cell → root)**: a per-(ds, mat_version)
-  "universe" cache. First miss fetches the *whole* lookup view, populates
-  a `{cell_id: root_id}` dict, and that one entry serves every forward
-  lookup at that mat_version for the cache TTL. The reverse-direction
-  ``_root_to_cell`` cache is opportunistically populated from the same
-  fetch, so root-side lookups for cells in the universe also become free.
+  "universe" cache. First miss fetches the *whole* lookup view and builds
+  a :class:`CellUniverse` — three columnar
+  :class:`~.columnar_lookup.IntKeyLookup` maps (sorted int64 keys +
+  ``np.searchsorted``), a few MB where the dicts it replaced were tens —
+  and that one entry serves every forward lookup at that mat_version.
+  Root-side lookups at the same mat_version read the universe's inverse
+  map directly; nothing is copied out of it.
 
 - **Live forward (cell → root)**: per-cell TTLCache with short TTL.
   Live mode drifts as proofreading lands, and the universe at a given
@@ -44,25 +46,34 @@ changes within a mat_version. So:
   small while honoring the moving target.
 
 - **Reverse (root → cell)**: per-root TTLCache, long TTL. ``root_id →
-  cell_id`` is invariant once known (a root id is a frozen identifier).
-  The universe-load above pre-warms most entries; the reverse-only path
-  hits CAVE only for root ids that aren't in the lookup view at all
-  (orphan roots without nucleus rows — covered by the optional
-  ``root_id_lookup_alt_tables``).
+  cell_id`` is invariant once known (a root id is a frozen identifier). Holds
+  only roots a request actually asked about: CAVE answers, plus hits
+  promoted from the universe or a cached soma table. The universe used
+  to be bulk-copied in on every load — a second, dict-shaped copy of the
+  whole table, outside the memory budget, into a cache smaller than it.
+
+  A materialized soma table already cached by the decoration service is
+  also consulted, read-only and L1-only (see :func:`_soma_root_to_cell`).
+  It used to be bulk-copied into the per-root cache on every soma fetch —
+  a second copy of a whole table, outside the memory budget, into a cache
+  smaller than the table.
 """
 
 import datetime as _dt
 import logging
 import threading
+import warnings
 from dataclasses import dataclass, field
 from typing import Iterable
 
+import numpy as np
 from cachetools import TTLCache
 
+from .columnar_lookup import IntKeyLookup, RowIndex
 from .keys import is_live
 from .query_runner import run_query
 from .request_state import current_timestamp
-from .swr import SingleFlight
+from .swr import ImmutableCache
 
 logger = logging.getLogger("cdv.cell_id")
 
@@ -100,69 +111,154 @@ def _lookup_query_factory(client, name: str, kind: str, **filters):
 # pod's previous fetch). Mat_versions are frozen, so entries never go
 # stale.
 #
-# Fallback path: this module-level TTLCache is used when there's no
-# active Flask request context (tools/scripts, tests). 7-day TTL is
-# "until process restart" for anything in the working set.
-_UNIVERSE_TTL = 7 * 24 * 3600
-_universe_mat: TTLCache = TTLCache(maxsize=64, ttl=_UNIVERSE_TTL)
+# Fallback path: this module-level ImmutableCache is used when there's
+# no active Flask request context (tools/scripts, tests). Inside the
+# memory budget like every other whole-table cache, and its
+# `get_or_fetch` single-flights the multi-second cold fetch.
+_universe_mat: ImmutableCache = ImmutableCache(maxsize=64)
 
-# Root → cell is invariant per-(ds, root_id) once known. The universe
-# load pre-populates this for every (cell_id, root_id) pair it sees,
-# so most reverse lookups become dict reads against this cache.
+# Root → cell is invariant per-(ds, root_id) once known. Per-root
+# entries for roots requests asked about (CAVE answers, plus universe /
+# soma hits promoted on read) — never a bulk copy of a table.
+#
+# Deliberately a raw TTLCache, outside the memory budget: entries are
+# ~150 bytes and the count bound (100k) caps it near 15 MB; per-entry
+# budget bookkeeping would cost about as much as the entries.
 _ROOT_TO_CELL_TTL = 7 * 24 * 3600
 _root_to_cell: TTLCache = TTLCache(maxsize=100_000, ttl=_ROOT_TO_CELL_TTL)
 
 # Live mode keeps per-cell entries with a short TTL because the universe
 # is moving. Bumping to per-universe would force a 94k-row refetch
 # every TTL window even when the user only cares about a handful of
-# cells.
+# cells. Outside the budget for the same reason as `_root_to_cell`.
 _CELL_TO_ROOT_LIVE_TTL = 5 * 60
 _cell_to_root_live: TTLCache = TTLCache(maxsize=10_000, ttl=_CELL_TO_ROOT_LIVE_TTL)
 
 _lock = threading.Lock()
 
-# Stampede protection for the no-app-context universe fetch. The app-cache
-# path gets the same guarantee from `LayeredImmutableCache.get_or_fetch`;
-# this covers tools/tests where there's no Flask app to hold the cache.
-_MODULE_UNIVERSE_FLIGHT = SingleFlight()
-
 
 @dataclass(frozen=True)
 class CellUniverse:
     """Materialized cell_id ↔ root_id mapping for one (datastack,
-    mat_version). Holds both directions so forward and reverse hits
-    are O(1) dict lookups.
+    mat_version), as three columnar int-keyed maps. Each reads like the
+    ``dict`` it replaced (``get``, ``in``, ``[]``, iteration order,
+    equality) and adds a vectorized ``get_many``.
 
-    ``cell_to_root`` is dense (every row of the lookup view). Values
-    are ``None`` when a cell's view row exists but its root has rolled
-    over to 0 (genuinely missing root_id).
+    ``cell_to_root`` is dense (every row of the lookup view; a repeated
+    cell id keeps its last row, as dict assignment did). Values are
+    ``None`` when a cell's view row exists but its root has rolled over
+    to 0 (genuinely missing root_id).
 
-    ``root_to_cell`` is built from the same data, dropping duplicate
-    root_ids (those are ambiguous — leave None and let the caller
-    decide). Use it for opportunistic root→cell answers; the
+    ``root_to_cell`` is built from the same data, skipping root 0. A
+    root on more than one row is ambiguous and maps to ``None`` so
+    callers see the collision rather than one arbitrary cell_id. The
     main+alt-tables path in :func:`root_ids_to_cell_ids` still handles
     root_ids that aren't in the lookup view at all.
 
     ``cell_to_pos`` is the nucleus position (``pt_position`` from the
-    lookup view) in micrometers per axis. Same key set as
-    ``cell_to_root``; values are ``None`` when the row's position
-    field is missing/null. Populated for free during the universe
-    fetch since the lookup view query returns pt_position anyway —
-    the cost was already paid. Callers reading positions get them as
-    O(1) dict reads, same shape as the root_id lookup.
+    lookup view) in micrometers, as a ``(x, y, z)`` tuple. Same key set
+    as ``cell_to_root`` (and the same key arrays, shared); ``None`` when
+    the row's position is missing/malformed; empty when the view has no
+    ``pt_position`` column.
+
+    Plain ``dict`` arguments are converted on construction (fixtures and
+    tests build small universes that way). ``nbytes`` counts shared
+    arrays once, so the memory budget sizes the entry accurately.
     """
 
-    cell_to_root: dict[int, int | None]
-    root_to_cell: dict[int, int | None]
-    cell_to_pos: dict[int, tuple[float, float, float] | None] = field(
-        default_factory=dict
-    )
+    cell_to_root: IntKeyLookup
+    root_to_cell: IntKeyLookup
+    cell_to_pos: IntKeyLookup = field(default_factory=lambda: IntKeyLookup.empty(3))
+
+    def __post_init__(self) -> None:
+        for name in ("cell_to_root", "root_to_cell", "cell_to_pos"):
+            value = getattr(self, name)
+            if not isinstance(value, IntKeyLookup):
+                object.__setattr__(self, name, IntKeyLookup.from_mapping(value))
+        arrays: dict[int, np.ndarray] = {}
+        for lookup in (self.cell_to_root, self.root_to_cell, self.cell_to_pos):
+            for arr in lookup.arrays_owned():
+                arrays[id(arr)] = arr
+        object.__setattr__(
+            self, "nbytes", int(sum(a.nbytes for a in arrays.values()) + 1024)
+        )
+
+    @classmethod
+    def from_frame(cls, df, cell_id_column: str) -> "CellUniverse":
+        """Build from the lookup view's frame. Same answers, ordering and
+        failure modes (the same ``astype("int64")`` conversions, so a
+        missing id/root raises exactly as before) as the per-row dict
+        loop this replaced — pinned by ``tests/test_cell_universe.py``.
+        """
+        if df.empty:
+            return cls(
+                cell_to_root=IntKeyLookup.empty(),
+                root_to_cell=IntKeyLookup.empty(),
+                cell_to_pos=IntKeyLookup.empty(3),
+            )
+        cids = df[cell_id_column].astype("int64").to_numpy()
+        rids = df["pt_root_id"].astype("int64").to_numpy()
+
+        cell_index = RowIndex(cids)
+        cell_to_root = IntKeyLookup.from_rows(cids, rids, rids != 0, index=cell_index)
+
+        nonzero = rids != 0
+        root_index = RowIndex(rids[nonzero])
+        root_to_cell = IntKeyLookup(
+            root_index.uniq,
+            root_index.order,
+            cids[nonzero][root_index.last],
+            root_index.counts == 1,
+        )
+
+        if "pt_position" in df.columns:
+            pos, has_pos = _parse_positions(df["pt_position"])
+            cell_to_pos = IntKeyLookup.from_rows(cids, pos, has_pos, index=cell_index)
+        else:
+            cell_to_pos = IntKeyLookup.empty(3)
+        return cls(
+            cell_to_root=cell_to_root,
+            root_to_cell=root_to_cell,
+            cell_to_pos=cell_to_pos,
+        )
+
+
+def _parse_positions(series) -> tuple[np.ndarray, np.ndarray]:
+    """``(n, 3)`` float64 positions plus a has-position mask.
+
+    The per-row rule: a value that is ``None``, has no ``__len__``, has
+    fewer than 3 items, or whose first three items don't all ``float()``
+    is no position. The common case — every row a 3-vector of numbers —
+    is converted in one numpy call; anything else (a ragged or null row
+    anywhere) falls back to the rule row by row.
+    """
+    items = list(series)
+    n = len(items)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            arr = np.array(items, dtype=np.float64)
+        if arr.shape == (n, 3):
+            return arr, np.ones(n, dtype=bool)
+    except Exception:
+        pass
+    arr = np.zeros((n, 3), dtype=np.float64)
+    has = np.zeros(n, dtype=bool)
+    for i, pos in enumerate(items):
+        if pos is None or not hasattr(pos, "__len__") or len(pos) < 3:
+            continue
+        try:
+            arr[i] = (float(pos[0]), float(pos[1]), float(pos[2]))
+        except (TypeError, ValueError):
+            continue
+        has[i] = True
+    return arr, has
 
 
 def clear_caches() -> None:
     """Test/admin entry point. The TTLs are otherwise self-managing."""
+    _universe_mat.clear()
     with _lock:
-        _universe_mat.clear()
         _root_to_cell.clear()
         _cell_to_root_live.clear()
 
@@ -186,10 +282,8 @@ def _get_universe(
          app context.
 
     First-miss path: queries the entire lookup view (no filter on the
-    cell_id column), builds both directional dicts indexed by
-    ``cell_id_column``, caches them, opportunistically populates the
-    ``_root_to_cell`` per-cell cache so future root-side lookups for
-    these cells are free even if the universe entry ages out.
+    cell_id column) and builds the columnar universe indexed by
+    ``cell_id_column``.
 
     The first-miss fetch is single-flighted: it's a multi-second CAVE
     query over the entire view, and concurrent misses on the same key
@@ -219,59 +313,18 @@ def _get_universe(
     # Fallback: module-level cache, used when there's no Flask context.
     fallback_key = (datastack, int(mat_version), view, kind, cell_id_column, "v3")
 
-    if app_cache is not None:
-        # `get_or_fetch` folds the hit check, the L2 consult and the
-        # cold fetch into one single-flighted call: the whole lookup view
-        # is a multi-second CAVE query, and before this every concurrent
-        # request that missed ran its own copy of it (the old code held
-        # the lock only around the write-back).
-        return app_cache.get_or_fetch(
-            app_key,
-            lambda: _fetch_universe(
-                client=client,
-                view=view,
-                kind=kind,
-                datastack=datastack,
-                cell_id_column=cell_id_column,
-            ),
+    def fetch() -> CellUniverse:
+        return _fetch_universe(
+            client=client, view=view, kind=kind, cell_id_column=cell_id_column
         )
 
-    with _lock:
-        hit_local = _universe_mat.get(fallback_key)
-    if hit_local is not None:
-        return hit_local
-    universe, _leader = _MODULE_UNIVERSE_FLIGHT.run(
-        fallback_key,
-        lambda: _fetch_universe_into_module_cache(
-            client=client,
-            view=view,
-            kind=kind,
-            datastack=datastack,
-            cell_id_column=cell_id_column,
-            fallback_key=fallback_key,
-        ),
-    )
-    return universe
-
-
-def _fetch_universe_into_module_cache(
-    *, client, view, kind, datastack, cell_id_column, fallback_key
-) -> CellUniverse:
-    """Leader body for the no-app-context path: re-check, fetch, store."""
-    with _lock:
-        hit = _universe_mat.get(fallback_key)
-    if hit is not None:
-        return hit
-    universe = _fetch_universe(
-        client=client,
-        view=view,
-        kind=kind,
-        datastack=datastack,
-        cell_id_column=cell_id_column,
-    )
-    with _lock:
-        _universe_mat[fallback_key] = universe
-    return universe
+    # `get_or_fetch` folds the hit check, the L2 consult (app cache) and
+    # the cold fetch into one single-flighted call: the whole lookup view
+    # is a multi-second CAVE query, and concurrent misses must not each
+    # run their own copy of it.
+    if app_cache is not None:
+        return app_cache.get_or_fetch(app_key, fetch)
+    return _universe_mat.get_or_fetch(fallback_key, fetch)
 
 
 def _fetch_universe(
@@ -279,15 +332,13 @@ def _fetch_universe(
     client,
     view: str,
     kind: str,
-    datastack: str,
     cell_id_column: str,
 ) -> CellUniverse:
     """Query the whole lookup view and build the :class:`CellUniverse`.
 
     Caller owns storage — this is the ``fetch`` half of a single-flighted
-    ``get_or_fetch``, so it must not write the universe cache itself. It
-    *does* prime the per-root reverse cache, which is per-pod scratch
-    rather than the cache being filled.
+    ``get_or_fetch``, so it writes no cache at all (in particular, it no
+    longer copies the reverse map into ``_root_to_cell``).
     """
     # Materialized views don't support ``live_query`` and the lookup view
     # is small (low-six-digits of rows for minnie65 scale; we've never
@@ -302,66 +353,7 @@ def _fetch_universe(
     # `desired_resolution`.
     qf = _lookup_query_factory(client, view, kind)
     df = qf.query(split_positions=False, desired_resolution=[1000, 1000, 1000])
-
-    cell_to_root: dict[int, int | None] = {}
-    root_counts: dict[int, int] = {}
-    if not df.empty:
-        for cid, rid in zip(
-            df[cell_id_column].astype("int64"), df["pt_root_id"].astype("int64")
-        ):
-            cid_i = int(cid)
-            rid_i = int(rid)
-            cell_to_root[cid_i] = rid_i if rid_i != 0 else None
-            if rid_i != 0:
-                root_counts[rid_i] = root_counts.get(rid_i, 0) + 1
-
-    # Reverse dict: only include unambiguous root_ids (those appearing
-    # exactly once). Ambiguous roots map to None so callers see the
-    # collision explicitly rather than getting one arbitrary cell_id.
-    root_to_cell: dict[int, int | None] = {}
-    if not df.empty:
-        for cid, rid in zip(
-            df[cell_id_column].astype("int64"), df["pt_root_id"].astype("int64")
-        ):
-            rid_i = int(rid)
-            if rid_i == 0:
-                continue
-            if root_counts[rid_i] == 1:
-                root_to_cell[rid_i] = int(cid)
-            else:
-                root_to_cell[rid_i] = None
-
-    # Nucleus positions (µm) keyed by cell_id. Same row set as
-    # cell_to_root. Missing/malformed pt_position values land as None
-    # so consumers can distinguish "we know this cell, no position"
-    # from "we don't know this cell at all" (latter = key absent).
-    cell_to_pos: dict[int, tuple[float, float, float] | None] = {}
-    if not df.empty and "pt_position" in df.columns:
-        for cid, pos in zip(df[cell_id_column].astype("int64"), df["pt_position"]):
-            cid_i = int(cid)
-            if pos is None or not hasattr(pos, "__len__") or len(pos) < 3:
-                cell_to_pos[cid_i] = None
-                continue
-            try:
-                cell_to_pos[cid_i] = (float(pos[0]), float(pos[1]), float(pos[2]))
-            except (TypeError, ValueError):
-                cell_to_pos[cid_i] = None
-
-    universe = CellUniverse(
-        cell_to_root=cell_to_root,
-        root_to_cell=root_to_cell,
-        cell_to_pos=cell_to_pos,
-    )
-
-    # Opportunistically prime the per-root cache so reverse-only
-    # lookups (e.g. the form-input flow on /neuron) hit warm without
-    # needing the universe entry to still be live. This is per-pod
-    # only — the universe cache covers the cross-pod case.
-    with _lock:
-        for rid, cid in root_to_cell.items():
-            _root_to_cell[(datastack, rid)] = cid
-
-    return universe
+    return CellUniverse.from_frame(df, cell_id_column)
 
 
 def _app_universe_cache():
@@ -413,11 +405,32 @@ def _cached_universe_for_reverse_lookup(
         cell_id_column,
         "v3",
     )
-    with _lock:
-        return _universe_mat.get(fallback_key)
+    hit = _universe_mat.get(fallback_key)
+    return hit[0] if hit is not None else None
 
 
 _SENTINEL = object()
+
+
+def _soma_root_to_cell(datastack: str, root_ids: list[int]) -> dict[int, int | None]:
+    """root → cell_id from materialized soma tables already in the
+    decoration service's L1 cache. Never fetches; ``{}`` outside an app
+    context or when no soma table for ``datastack`` is cached.
+
+    Pairs are mat-version-invariant (a root id is frozen), so any cached
+    materialization of the soma table answers — the same scope the old
+    bulk copy into ``_root_to_cell`` had.
+    """
+    try:
+        from flask import current_app, has_app_context
+    except ImportError:  # pragma: no cover — flask is a hard dep
+        return {}
+    if not has_app_context():
+        return {}
+    service = current_app.extensions.get("dcv_decoration")
+    if service is None:
+        return {}
+    return service.soma_cell_ids_from_l1(datastack, root_ids)
 
 
 def cell_ids_to_root_ids(
@@ -432,7 +445,7 @@ def cell_ids_to_root_ids(
 
     Materialized mode: routes through the per-(ds, mv) universe cache.
     First miss fetches the whole lookup view; subsequent calls (any
-    cell_id at the same ds+mv) are pure dict reads.
+    cell_id at the same ds+mv) are one vectorized search.
 
     Live mode: per-cell TTLCache with short TTL. The universe is moving;
     a per-universe cache would either drift or thrash. Each missed
@@ -465,7 +478,7 @@ def cell_ids_to_root_ids(
         # Cells outside the universe simply weren't in the view —
         # represent as None to keep the wire shape uniform with the
         # legacy implementation.
-        return {cid: universe.cell_to_root.get(cid) for cid in cell_ids}
+        return dict(zip(cell_ids, universe.cell_to_root.get_many(cell_ids)))
 
     # Live mode: per-cell TTLCache with short TTL.
     out: dict[int, int | None] = {}
@@ -524,7 +537,7 @@ def cell_ids_to_positions(
     """Resolve cell_ids → nucleus positions (µm) at a materialized
     version. Reads from the same universe cache that powers
     ``cell_ids_to_root_ids`` — positions ride along on every universe
-    fetch, so this is a pure dict lookup once the universe is warm.
+    fetch, so this is a pure array lookup once the universe is warm.
 
     Live mode is not supported in v1 — returns an empty mapping. Live
     universes change with proofreading; per-cell position queries
@@ -550,7 +563,7 @@ def cell_ids_to_positions(
         mat_version=int(mat_version),
         cell_id_column=cell_id_column,
     )
-    return {cid: universe.cell_to_pos.get(cid) for cid in cell_ids}
+    return dict(zip(cell_ids, universe.cell_to_pos.get_many(cell_ids)))
 
 
 def root_ids_to_cell_ids(
@@ -563,10 +576,11 @@ def root_ids_to_cell_ids(
 ) -> dict[int, int | None]:
     """Resolve current root ids → cell ids. Unmapped or ambiguous → None.
 
-    Fast path: if the materialized universe for ``(datastack,
-    mat_version)`` is already loaded (an earlier forward lookup, or a
-    decoration cold fetch that back-populated the per-root cache), serve
-    from its inverse dict — pure O(1) lookups, no CAVE call.
+    Fast paths, none of which call CAVE: the per-root cache; then, if
+    the materialized universe for ``(datastack, mat_version)`` is
+    already loaded, its inverse map; then any materialized soma table
+    the decoration service holds in L1 for this datastack (single-soma
+    root → its cell id, multi-soma → ``None``).
 
     Slow path: query ``root_id_lookup_main_table`` filtered by the
     misses, fall through to ``root_id_lookup_alt_tables`` for anything
@@ -599,6 +613,9 @@ def root_ids_to_cell_ids(
     # and its universe is already loaded — we never trigger a cold
     # universe fetch from the reverse path because the main+alt-table
     # query is usually narrower and faster for a small set of root_ids).
+    # Ahead of the soma table: the universe is the datastack's configured
+    # lookup resource, and it is what the per-root cache was pre-warmed
+    # from when the universe used to be bulk-copied into it.
     live = is_live(mat_version)
     if misses and not live and mat_version is not None:
         universe = _cached_universe_for_reverse_lookup(
@@ -607,18 +624,27 @@ def root_ids_to_cell_ids(
             mat_version=int(mat_version),
         )
         if universe is not None:
-            still_missing: list[int] = []
-            for rid in misses:
-                if rid in universe.root_to_cell:
-                    cid = universe.root_to_cell[rid]
-                    out[rid] = cid
-                    # Promote into the per-root cache so subsequent
-                    # calls hit even if the universe entry ages out.
-                    with _lock:
+            found = universe.root_to_cell.get_many(misses, default=_SENTINEL)
+            hits = {r: c for r, c in zip(misses, found) if c is not _SENTINEL}
+            if hits:
+                out.update(hits)
+                # Promote the roots asked about (not the table) so later
+                # calls hit even after the universe entry is evicted.
+                with _lock:
+                    for rid, cid in hits.items():
                         _root_to_cell[(datastack, rid)] = cid
-                else:
-                    still_missing.append(rid)
-            misses = still_missing
+                misses = [rid for rid in misses if rid not in hits]
+
+    # Pass 2b: a soma table the decoration cache already holds. Read-only
+    # and L1-only; hits are promoted like universe hits above.
+    if misses:
+        soma_hits = _soma_root_to_cell(datastack, misses)
+        if soma_hits:
+            with _lock:
+                for rid, cid in soma_hits.items():
+                    out[rid] = cid
+                    _root_to_cell[(datastack, rid)] = cid
+            misses = [rid for rid in misses if rid not in soma_hits]
 
     if not misses:
         return out

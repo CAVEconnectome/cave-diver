@@ -1,16 +1,20 @@
 """Stale-while-revalidate decorations for cell-type and per-root-id soma counts.
 
-Both kinds are cached as full per-(ds, mv, table) snapshots — a `dict[int, value]`
-that maps every root_id in the table to its decoration value. Caching at this
+Both kinds are cached as full per-(ds, mv, table) snapshots — an immutable
+columnar object (:mod:`.columnar_lookup`) that behaves as a read-only
+`Mapping[int, value]` over every root_id in the table. Caching at this
 granularity (one entry per table, not per root_id) means cross-navigation hits
-reuse the same in-memory dict, and revalidation is one CAVE call regardless of
-how many root_ids the request touched.
+reuse the same in-memory object, and revalidation is one CAVE call regardless
+of how many root_ids the request touched. Readers pull records only for the
+roots they need (`lookup_records` and friends); nothing on a request path
+builds a Python dict per table row.
 """
 
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -19,6 +23,15 @@ import pandas as pd
 from cachetools import TTLCache
 from flask import current_app
 
+from .columnar_lookup import (
+    DecorationTable,
+    OverlayLookup,
+    SomaLookup,
+    lookup_columns,
+    lookup_contains,
+    lookup_records,
+    soma_cell_ids,
+)
 from .keys import is_live
 from .observability import log_context
 from .query_runner import run_query
@@ -75,6 +88,10 @@ _TICKET_REFRESH_DEADLINE_SECONDS = 2 * 60
 # a backstop against a wedged CAVE call holding a gthread worker forever,
 # not an operator-tunable latency budget.
 _COLD_FETCH_TIMEOUT_SECONDS = 300.0
+
+# How many materialized soma snapshots per datastack the root -> cell_id
+# bridge remembers (keys only; see `DecorationService._note_soma_key`).
+_SOMA_KEYS_PER_DATASTACK = 16
 
 
 def _cold_fetch_pool() -> ThreadPoolExecutor:
@@ -266,6 +283,52 @@ class DecorationService:
         # `_BaseCacheStorage` in `swr.py`.
         self.tickets: TTLCache = TTLCache(maxsize=4096, ttl=_TICKET_TTL_SECONDS)
         self._tickets_lock = threading.Lock()
+        # Materialized soma-cache keys per (un-aliased) datastack, most
+        # recent last. Lets `cell_id.root_ids_to_cell_ids` answer from a
+        # soma table already in L1 instead of having every soma row copied
+        # into its per-root cache. Keys only — the values stay in the
+        # budgeted cache, and an evicted entry is simply a miss.
+        self._soma_keys: dict[str, OrderedDict] = {}
+        self._soma_keys_lock = threading.Lock()
+
+    def _note_soma_key(self, ds: str, mat_version, key) -> None:
+        """Remember a materialized soma snapshot now in L1 (see
+        :meth:`soma_cell_ids_from_l1`). Live snapshots are skipped: live
+        cell ids drift, so they were never a root -> cell source."""
+        if is_live(mat_version):
+            return
+        with self._soma_keys_lock:
+            keys = self._soma_keys.setdefault(ds, OrderedDict())
+            keys.pop(key, None)
+            keys[key] = None
+            while len(keys) > _SOMA_KEYS_PER_DATASTACK:
+                keys.popitem(last=False)
+
+    def soma_cell_ids_from_l1(self, ds: str, root_ids) -> dict[int, int | None]:
+        """root -> cell_id from materialized soma snapshots already in L1.
+
+        Read-only and L1-only: no CAVE call, no GCS read. A single-soma
+        root maps to its cell id, a multi-soma root to ``None``
+        (ambiguous); a root no cached soma table carries is absent from
+        the result. Newest snapshot first. Same answers the per-root
+        cache used to get from a bulk copy of every soma row — a root id
+        is frozen, so the pair holds for any mat_version.
+        """
+        with self._soma_keys_lock:
+            keys = list(reversed(self._soma_keys.get(ds, ())))
+        out: dict[int, int | None] = {}
+        remaining = [int(r) for r in root_ids]
+        for key in keys:
+            if not remaining:
+                break
+            meta = _l1_meta(self.num_soma_mat, key)
+            if meta is None:
+                continue
+            found = soma_cell_ids(meta[0], remaining)
+            if found:
+                out.update(found)
+                remaining = [r for r in remaining if r not in found]
+        return out
 
     def cache_for(self, kind: Literal["num_soma", "table"], live: bool):
         if kind == "table":
@@ -283,8 +346,8 @@ class DecorationService:
         soma_root_id_column: str = "pt_root_id",
         timestamp=None,
         stages: dict | None = None,
-    ) -> dict[int, dict]:
-        """Unconditional fetch -> cache.set -> cell-id-backfill.
+    ) -> SomaLookup | DecorationTable:
+        """Unconditional fetch -> cache.set.
 
         This is the *revalidation* writer: it always re-queries CAVE and
         overwrites the entry, which is the whole point of a background
@@ -292,11 +355,10 @@ class DecorationService:
         :meth:`load_cold` instead, which adds single-flight so a burst
         of concurrent cold requests costs one CAVE query.
 
-        Fetcher dispatch, cache-key construction (via
-        :func:`decoration_cache_key`, which applies the alias) and the
-        soma cell-id back-population all happen here, in exactly one
-        place, so the writers can't drift. Returns the freshly fetched
-        lookup dict so callers can use it directly.
+        Fetcher dispatch and cache-key construction (via
+        :func:`decoration_cache_key`, which applies the alias) happen
+        here, in exactly one place, so the writers can't drift. Returns
+        the freshly fetched lookup so callers can use it directly.
         """
         from .cache_accessors import decoration_cache_key
 
@@ -313,9 +375,10 @@ class DecorationService:
         )
         # The accessor's key builder applies cache_datastack() so every
         # writer lands on the same key the request-path readers consult.
-        self.cache_for(kind, live).set(
-            decoration_cache_key(ds, mat_version, table), value
-        )
+        key = decoration_cache_key(ds, mat_version, table)
+        self.cache_for(kind, live).set(key, value)
+        if kind == "num_soma":
+            self._note_soma_key(ds, mat_version, key)
         return value
 
     def load_cold(
@@ -329,7 +392,7 @@ class DecorationService:
         soma_root_id_column: str = "pt_root_id",
         timestamp=None,
         stages: dict | None = None,
-    ) -> dict[int, dict]:
+    ) -> SomaLookup | DecorationTable:
         """Request-path cold miss: fetch under single-flight.
 
         Differs from :meth:`refresh_cache` in exactly one way — it goes
@@ -348,7 +411,7 @@ class DecorationService:
         cache = self.cache_for(kind, is_live(mat_version))
         key = decoration_cache_key(ds, mat_version, table)
 
-        def _fetch() -> dict[int, dict]:
+        def _fetch() -> SomaLookup | DecorationTable:
             return self._fetch_snapshot(
                 kind=kind,
                 ds=ds,
@@ -360,7 +423,11 @@ class DecorationService:
                 stages=stages,
             )
 
-        return cache.get_or_fetch(key, _fetch)
+        value = cache.get_or_fetch(key, _fetch)
+        if kind == "num_soma":
+            # Also covers an L2 promotion, which never reaches `_fetch`.
+            self._note_soma_key(ds, mat_version, key)
+        return value
 
     def _fetch_snapshot(
         self,
@@ -373,10 +440,9 @@ class DecorationService:
         soma_root_id_column: str,
         timestamp,
         stages: dict | None,
-    ) -> dict[int, dict]:
-        """Fetcher dispatch + soma cell-id back-population, without the
-        cache write. Both writers above compose it with their own
-        storage policy."""
+    ) -> SomaLookup | DecorationTable:
+        """Fetcher dispatch, without the cache write. Both writers above
+        compose it with their own storage policy."""
         if kind == "num_soma":
             value = _fetch_num_soma_table(
                 client,
@@ -394,11 +460,10 @@ class DecorationService:
                 stages=stages,
                 timestamp=timestamp,
             )
-        # The soma fetch is also the canonical (root_id, cell_id) source —
-        # back-populate the cell-id caches. Materialized mode only: a
-        # concrete integer version pins stable cell_ids; live ids drift.
-        if kind == "num_soma" and not is_live(mat_version):
-            _populate_cell_id_caches_from_soma(value, ds)
+        # The soma table is also a (root_id, cell_id) source. It used to be
+        # copied row by row into `cell_id._root_to_cell`; the bridge now
+        # reads the cached lookup itself (`soma_cell_ids_from_l1`), which
+        # the writers above register once the value is in L1.
         return value
 
     def stats(self) -> dict[str, int]:
@@ -556,7 +621,7 @@ class DecorationService:
         # cell-type / annotation table reported `ready` with empty deltas
         # (or `in_flight` forever when a soma table was also present), and
         # the stale annotation values were never corrected.
-        table_lookups: dict[str, dict[int, dict]] = {}
+        table_lookups: dict[str, Mapping[int, dict]] = {}
         table_cache = self.cache_for("table", live)
         for tbl, served_at in table_served_at.items():
             meta = _l1_meta(table_cache, decoration_cache_key(ds, mv, tbl))
@@ -573,16 +638,26 @@ class DecorationService:
         comparable = (soma_lookup is not None) == bool(ticket.get("soma_included"))
         rows: dict[int, int] = ticket["rows"]
 
+        # Records for just the ticket's roots, one vectorized read per
+        # source — never a walk of the whole cached table.
+        soma_recs = (
+            lookup_records(soma_lookup, rows) if soma_lookup is not None else None
+        )
+        table_recs = {
+            tbl: lookup_records(tbl_data, rows)
+            for tbl, tbl_data in table_lookups.items()
+        }
+
         deltas: dict[int, dict[str, Any]] = {}
         for rid, served_digest in rows.items():
             current: dict[str, Any] = {}
-            if soma_lookup is not None:
-                soma_rec = soma_lookup.get(rid) or {}
+            if soma_recs is not None:
+                soma_rec = soma_recs.get(rid) or {}
                 current["num_soma"] = int(soma_rec.get("num_soma", 0))
                 if "cell_id" in soma_rec:
                     current["cell_id"] = soma_rec["cell_id"]
-            for tbl, tbl_data in table_lookups.items():
-                for k, v in (tbl_data.get(rid) or {}).items():
+            for tbl, recs in table_recs.items():
+                for k, v in (recs.get(rid) or {}).items():
                     current[f"{tbl}.{k}"] = v
             if not current:
                 continue
@@ -659,8 +734,9 @@ def _fetch_decoration_table(
     *,
     stages: dict | None = None,
     timestamp=None,
-) -> dict[int, list[dict]]:
-    """Fetch a generic annotation table whole, return `{root_id: [record, ...]}`.
+) -> DecorationTable:
+    """Fetch a generic annotation table whole, return `{root_id: [record, ...]}`
+    as a columnar :class:`DecorationTable`.
 
     Skips system/positional/reference columns; keeps user-meaningful annotation
     fields (cell_type, status flags, scores, free text, …). Rows whose root id
@@ -686,7 +762,7 @@ def _fetch_decoration_table(
     return _decoration_df_to_lookup(df)
 
 
-def _decoration_df_to_lookup(df) -> dict[int, list[dict]]:
+def _decoration_df_to_lookup(df) -> DecorationTable:
     """Shared post-fetch processing for decoration tables: column filtering,
     then `{root_id: [record, ...]}` preserving EVERY row for a root.
 
@@ -702,86 +778,25 @@ def _decoration_df_to_lookup(df) -> dict[int, list[dict]]:
     were gone from the cache so nothing downstream could tell the two
     apart or explain the gap.
 
-    So the cache now keeps what CAVE returned. Consumers that need the
-    m:1 view call :func:`unambiguous_rows`, which reproduces the old
-    behavior exactly; :func:`ambiguous_roots` names the roots that violate
-    it so the violation can be disclosed instead of silently swallowed.
+    So the cache keeps what CAVE returned. Consumers that need the m:1
+    view call :func:`unambiguous_rows`, which reproduces the old behavior
+    exactly; :func:`ambiguous_roots` names the roots that violate it so the
+    violation can be disclosed instead of silently swallowed.
 
     Rows with a missing or `0` root are still dropped — that is not
-    ambiguity, it is an unusable key.
+    ambiguity, it is an unusable key. So are rows none of whose kept
+    columns has a value.
 
-    Performance note: an earlier version used `df.iterrows()` which costs
-    ~100µs per row. At 80K-row scale (cell_type table for minnie65) that
-    was ~8s in pure Python. This version does the per-row dict
-    construction via `df.to_dict(orient="records")` (C-level pandas),
-    leaving only a tight inner loop for NA filtering and grouping.
+    **Storage.** The result is a :class:`DecorationTable`: numpy columns
+    (strings as categorical codes) behind a read-only `Mapping` with the
+    old dict's semantics. A dict per row cost ~430 bytes a row and peaked
+    at twice that while being built; the column filtering rules live in
+    :meth:`DecorationTable.from_frame`.
     """
-    if df.empty:
-        return {}
-    root_col = (
-        "pt_root_id"
-        if "pt_root_id" in df.columns
-        else next((c for c in df.columns if c.endswith("_root_id")), None)
-    )
-    if root_col is None:
-        return {}
-    skip_exact = {
-        root_col,
-        "id",
-        "created",
-        "valid",
-        "id_ref",
-        "created_ref",
-        "valid_ref",
-        "target_id",
-        "deleted",
-    }
-    skip_suffixes = (
-        "_position_x",
-        "_position_y",
-        "_position_z",
-        "_supervoxel_id",
-        "_root_id",
-    )
-    keep_cols = [
-        c
-        for c in df.columns
-        if c not in skip_exact and not any(c.endswith(s) for s in skip_suffixes)
-    ]
-
-    # An unusable key, unlike a duplicated one, carries no information to
-    # preserve. Vectorized boolean masking instead of per-row checks.
-    valid_root = df[root_col].notna() & (df[root_col] != 0)
-    df = df[valid_root]
-    if df.empty:
-        return {}
-
-    # `to_dict(orient="records")` is the C-level shortcut. Note it is
-    # `records`, not `index`: an index-oriented dict silently overwrites on
-    # a duplicated key, which is the very thing being preserved here.
-    roots = df[root_col].tolist()
-    records = df[keep_cols].to_dict(orient="records")
-
-    out: dict[int, list[dict]] = {}
-    NA = pd.NA  # local-binding for tight loop
-    for rid, rec in zip(roots, records):
-        cleaned: dict = {}
-        for k, v in rec.items():
-            # Inline NA check — `_is_missing()` was a function call per
-            # cell and showed up at the top of the profile at this scale.
-            # Three-way explicit check covers None / NaN / pd.NA in
-            # ~constant time.
-            if v is None or v is NA:
-                continue
-            if isinstance(v, float) and v != v:  # NaN
-                continue
-            cleaned[k] = v
-        if cleaned:
-            out.setdefault(int(rid), []).append(cleaned)
-    return out
+    return DecorationTable.from_frame(df)
 
 
-def unambiguous_rows(snapshot: dict[int, list[dict]]) -> dict[int, dict]:
+def unambiguous_rows(snapshot: Mapping[int, list[dict]]) -> Mapping[int, dict]:
     """The m:1 view of a snapshot: `{root_id: record}` for roots carrying
     exactly one row.
 
@@ -790,15 +805,22 @@ def unambiguous_rows(snapshot: dict[int, list[dict]]) -> dict[int, dict]:
     because there is no defensible way to pick one. The difference from
     before is only that the discarded rows still exist, so the omission can
     be counted and explained rather than looking like absent data.
+
+    For a cached :class:`DecorationTable` this is a view over the same
+    arrays (no copy, O(1)); a plain dict still gets a dict.
     """
+    if isinstance(snapshot, DecorationTable):
+        return snapshot.unambiguous()
     return {rid: rows[0] for rid, rows in snapshot.items() if len(rows) == 1}
 
 
-def ambiguous_roots(snapshot: dict[int, list[dict]]) -> list[int]:
+def ambiguous_roots(snapshot: Mapping[int, list[dict]]) -> list[int]:
     """Roots carrying more than one row — i.e. where the table is not m:1.
 
     Sorted so callers can report a stable sample.
     """
+    if isinstance(snapshot, DecorationTable):
+        return snapshot.ambiguous_roots()
     return sorted(rid for rid, rows in snapshot.items() if len(rows) > 1)
 
 
@@ -810,7 +832,7 @@ def _fetch_decoration_table_filtered(
     *,
     stages: dict | None = None,
     timestamp=None,
-) -> dict[int, list[dict]]:
+) -> DecorationTable:
     """Filtered counterpart to `_fetch_decoration_table` — fetch only rows
     whose pt_root_id is in `root_ids`.
 
@@ -824,7 +846,7 @@ def _fetch_decoration_table_filtered(
     Empty `root_ids` short-circuits — no CAVE round-trip.
     """
     if not root_ids:
-        return {}
+        return DecorationTable.empty()
     qf = _decoration_query_factory(
         client, table, mat_version, pt_root_id=list(root_ids)
     )
@@ -904,14 +926,14 @@ def _extract_new_roots(delta) -> set[int]:
 
 def _apply_live_delta(
     *,
-    snapshot: dict[int, dict],
+    snapshot: Mapping[int, dict],
     snapshot_time: float,
     partner_ids: list[int],
     target_time: _dt.datetime,
     client,
     fetcher,
     request_stages: dict | None,
-) -> dict[int, dict]:
+) -> Mapping[int, dict]:
     """Overlay fresh data on top of a (slightly stale) bulk snapshot.
 
     Strategy (Option D — bulk-cache + targeted-fill-in):
@@ -934,6 +956,10 @@ def _apply_live_delta(
 
     No-op when `snapshot` is None (cold cache — caller falls back to
     bulk fetch) or when there's nothing to fill in.
+
+    The merge is an :class:`OverlayLookup` (fresh wins, base untouched),
+    not a copy: the base is the whole cached table, and copying it per
+    request is exactly the cost the columnar cache exists to avoid.
     """
     if not snapshot or not partner_ids:
         return snapshot or {}
@@ -945,7 +971,9 @@ def _apply_live_delta(
     # the table after the snapshot was taken, regardless of whether it
     # got flagged as a "new root" in the chunkedgraph delta).
     partner_set = {int(p) for p in partner_ids}
-    affected = (new_roots & partner_set) | (partner_set - snapshot.keys())
+    in_snapshot = lookup_contains(snapshot, partner_set)
+    absent = {p for p, present in in_snapshot.items() if not present}
+    affected = (new_roots & partner_set) | absent
     if not affected:
         return snapshot
 
@@ -954,10 +982,9 @@ def _apply_live_delta(
         timestamp=target_time,
         stages=request_stages,
     )
-    # Shallow copy + overlay so the cached snapshot dict isn't mutated.
-    merged = dict(snapshot)
-    merged.update(fresh)
-    return merged
+    # Overlay rather than copy: the cached snapshot is never mutated, and
+    # never duplicated either.
+    return OverlayLookup(snapshot, fresh)
 
 
 def _is_missing(v) -> bool:
@@ -981,7 +1008,7 @@ def _fetch_num_soma_table(
     *,
     stages: dict | None = None,
     timestamp=None,
-) -> dict[int, dict]:
+) -> SomaLookup:
     """Per-root-id soma decoration: `{num_soma, cell_id?, pt_position?}`.
 
     `cell_id` and `pt_position` are included only when a root id has exactly
@@ -1003,60 +1030,20 @@ def _fetch_num_soma_table(
             desired_resolution=[1, 1, 1],
             select_columns=[soma_root_id_column, "id", "pt_position"],
         )
-    if df.empty:
-        return {}
     return _soma_df_to_lookup(df, soma_root_id_column)
 
 
-def _soma_df_to_lookup(df, soma_root_id_column: str) -> dict[int, dict]:
+def _soma_df_to_lookup(df, soma_root_id_column: str) -> SomaLookup:
     """Shared post-fetch processing for the soma table. Per-partner
     groupby + dedup logic — multi-nucleus partners get `num_soma` only
     (cell_id/pt_position omitted as ambiguous). Used by both bulk and
     filtered fetchers so output semantics are identical.
 
-    Vectorized: `groupby.size()` for counts, then `to_dict(orient="records")`
-    over the unique-root subset for cell_id/pt_position. Avoids the
-    per-group Python loop that was 5-8 seconds on minnie65's full
-    nucleus_neuron_svm + soma table sweep at ~80K rows.
+    Returns a columnar :class:`SomaLookup` — per-root arrays behind a
+    read-only `Mapping` with the old dict's semantics and records — rather
+    than one dict per root, which cost ~300 bytes a root.
     """
-    if df.empty:
-        return {}
-    df = df[df[soma_root_id_column] != 0]
-    if df.empty:
-        return {}
-
-    counts = df.groupby(soma_root_id_column).size()
-    out: dict[int, dict] = {
-        int(rid): {"num_soma": int(count)} for rid, count in counts.items()
-    }
-
-    # Subset to partners with exactly one row — these are the ones for
-    # which we can attach an unambiguous cell_id and pt_position.
-    # `duplicated(keep=False) → True` for every row whose key appears
-    # more than once; the inversion gives us the singletons.
-    is_unique = ~df.duplicated(subset=soma_root_id_column, keep=False)
-    singles = df[is_unique]
-    if singles.empty:
-        return out
-
-    pos_cols = ["pt_position_x", "pt_position_y", "pt_position_z"]
-    has_pos = all(c in singles.columns for c in pos_cols)
-    select_cols = [soma_root_id_column, "id"] + (pos_cols if has_pos else [])
-    records = singles[select_cols].to_dict(orient="records")
-    NA = pd.NA
-    for rec in records:
-        rid = int(rec[soma_root_id_column])
-        out[rid]["cell_id"] = str(int(rec["id"]))
-        if has_pos:
-            xs = (rec["pt_position_x"], rec["pt_position_y"], rec["pt_position_z"])
-            ok = True
-            for v in xs:
-                if v is None or v is NA or (isinstance(v, float) and v != v):
-                    ok = False
-                    break
-            if ok:
-                out[rid]["pt_position"] = [float(xs[0]), float(xs[1]), float(xs[2])]
-    return out
+    return SomaLookup.from_frame(df, soma_root_id_column)
 
 
 def _fetch_num_soma_table_filtered(
@@ -1068,12 +1055,12 @@ def _fetch_num_soma_table_filtered(
     *,
     stages: dict | None = None,
     timestamp=None,
-) -> dict[int, dict]:
+) -> SomaLookup:
     """Filtered counterpart to `_fetch_num_soma_table` — fetch only soma
     rows whose root id is in `root_ids`. Same return shape; same dedup
     semantics for multi-nucleus partners."""
     if not root_ids:
-        return {}
+        return SomaLookup.empty()
     qf = _decoration_query_factory(
         client, soma_table, mat_version, **{soma_root_id_column: list(root_ids)}
     )
@@ -1086,41 +1073,7 @@ def _fetch_num_soma_table_filtered(
             desired_resolution=[1, 1, 1],
             select_columns=[soma_root_id_column, "id", "pt_position"],
         )
-    if df.empty:
-        return {}
     return _soma_df_to_lookup(df, soma_root_id_column)
-
-
-def _populate_cell_id_caches_from_soma(
-    soma_dict: dict[int, dict],
-    datastack: str,
-) -> None:
-    """The soma fetch is also a canonical source of cell-id ↔ root-id pairs
-    for the single-soma case (the only case where cell_id is meaningful).
-
-    Populates ``_root_to_cell`` in `services/cell_id.py` (per-root, long
-    TTL): every single-soma row pins ``(ds, root_id) -> cell_id``;
-    multi-soma roots pin ``-> None`` so ambiguity is captured explicitly.
-    ``cell_ids_to_root_ids`` reads it on its reverse fast path.
-
-    It deliberately does *not* seed the materialized cell-id universe.
-    That cache is keyed by the full lookup identity — ``(ds, mv, view,
-    kind, cell_id_column, "v3")`` — and readers prefer the per-app cache
-    over the module-level fallback entirely, so a soma-derived entry
-    under a shorter key was never reachable. Building the universe stays
-    the lookup view's job, where the key matches what readers ask for.
-
-    The pairs written here are mat-version-invariant by construction (a
-    root id is a frozen identifier), so no version is threaded in.
-    """
-    from .cell_id import _lock, _root_to_cell
-
-    with _lock:
-        for rid, rec in soma_dict.items():
-            if "cell_id" in rec:
-                _root_to_cell[(datastack, rid)] = int(rec["cell_id"])
-            else:
-                _root_to_cell[(datastack, rid)] = None
 
 
 # -- Lookup with SWR semantics --------------------------------------------------
@@ -1149,8 +1102,10 @@ class TableSnapshot:
     table: str
     #: The m:1 view — one record per root. Roots the source table carries
     #: several rows for are ABSENT here (see `ambiguous_root_count`),
-    #: because there is no defensible way to pick one of them.
-    rows: dict[int, dict[str, Any]]
+    #: because there is no defensible way to pick one of them. A read-only
+    #: view over the cached table (or a plain dict): read it with
+    #: `columnar_lookup.lookup_records` for many roots at once.
+    rows: Mapping[int, dict[str, Any]]
     columns: tuple[str, ...]
     status: Literal["fresh", "stale", "unavailable"]
     fetched_at: float | None
@@ -1172,24 +1127,21 @@ class TableSnapshot:
         return len(self.ambiguous)
 
 
-def _snapshot_columns(rows: dict[int, dict[str, Any]]) -> tuple[str, ...]:
+def _snapshot_columns(rows: Mapping[int, dict[str, Any]]) -> tuple[str, ...]:
     """Union of value keys across a snapshot, in first-seen order.
 
     Computed once per table here so the merge loop never re-walks the
-    snapshot. ``pt_position`` is excluded: it is smuggled through the soma
-    path for spatial features and is not a user-facing column.
+    snapshot (and for a columnar view, precomputed when the table was
+    built — no walk at all). ``pt_position`` is excluded: it is smuggled
+    through the soma path for spatial features and is not a user-facing
+    column.
     """
-    seen: dict[str, None] = {}
-    for record in rows.values():
-        for key in record:
-            if key != "pt_position":
-                seen.setdefault(key, None)
-    return tuple(seen)
+    return tuple(c for c in lookup_columns(rows) if c != "pt_position")
 
 
 def _build_snapshot(
     table: str,
-    raw: dict[int, list[dict]] | None,
+    raw: Mapping[int, list[dict]] | None,
     *,
     status: Literal["fresh", "stale", "unavailable"],
     fetched_at: float | None,
@@ -1406,7 +1358,7 @@ def lookup_decorations(
 
     # `soma_lookup[root_id] = {"num_soma": int, "cell_id"?: str}` — cell_id only
     # present when the root has a single row in the soma table.
-    soma_lookup: dict[int, dict[str, Any]] | None = None
+    soma_lookup: Mapping[int, dict[str, Any]] | None = None
 
     # First pass: read caches synchronously. Decide which need a synchronous
     # cold fetch (no cache or hard-expired) vs an async revalidation (stale).
@@ -1456,7 +1408,7 @@ def lookup_decorations(
     # below. `table_lookups[table]` = {root_id: {col: value}} or None when cold.
     # Cell-type tables flow through here just like any other annotation
     # source — there's no longer a dedicated cell-type code path.
-    table_lookups: dict[str, dict[int, dict] | None] = {}
+    table_lookups: dict[str, Mapping[int, dict] | None] = {}
     table_snapshot_times: dict[str, float] = {}
     for tbl in decoration_tables or []:
         if not tbl or tbl == soma_table:
@@ -1651,12 +1603,25 @@ def lookup_decorations(
                     request_stages=ctx.stages,
                 )
 
+    # Pull records for just the requested roots, one vectorized read per
+    # source. The cached tables are whole-table columnar objects; asking
+    # them root by root is fine, but batching is what keeps a 10k-partner
+    # request cheap.
+    wanted = [int(rid) for rid in root_ids]
+    soma_recs = (
+        lookup_records(soma_lookup, wanted) if soma_lookup is not None else None
+    )
+    table_recs = {
+        tbl: lookup_records(tbl_data, wanted)
+        for tbl, tbl_data in table_lookups.items()
+        if tbl_data is not None
+    }
+
     served: dict[int, dict[str, Any]] = {}
-    for rid in root_ids:
-        rid = int(rid)
+    for rid in wanted:
         rec: dict[str, Any] = {}
-        if soma_lookup is not None:
-            soma_rec = soma_lookup.get(rid) or {}
+        if soma_recs is not None:
+            soma_rec = soma_recs.get(rid) or {}
             rec["num_soma"] = int(soma_rec.get("num_soma", 0))
             if "cell_id" in soma_rec:
                 rec["cell_id"] = soma_rec["cell_id"]
@@ -1670,10 +1635,8 @@ def lookup_decorations(
         # tables that both expose `cell_type` (or anything else) coexist
         # cleanly. The SPA renders the dot-prefix as a group header above
         # the column.
-        for tbl, tbl_data in table_lookups.items():
-            if tbl_data is None:
-                continue
-            extra = tbl_data.get(rid)
+        for tbl, recs in table_recs.items():
+            extra = recs.get(rid)
             if not extra:
                 continue
             for k, v in extra.items():
@@ -1703,9 +1666,10 @@ def lookup_decorations(
     for tbl, tbl_data in table_lookups.items():
         if not tbl_data:
             continue
-        bare_cols: set[str] = set()
-        for rec in tbl_data.values():
-            bare_cols.update(rec.keys())
+        # Every column any record in the (m:1) table carries — the whole
+        # table, not just the served roots, so the group is stable across
+        # views. Precomputed on a columnar view; no record walk.
+        bare_cols = set(lookup_columns(tbl_data))
         if bare_cols:
             groups.append(
                 {
