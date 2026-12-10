@@ -142,7 +142,19 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     CDV_THREADS=8 \
     CDV_TIMEOUT=120 \
     CDV_GRACEFUL_TIMEOUT=90 \
-    CDV_KEEPALIVE=75
+    CDV_KEEPALIVE=75 \
+    ARROW_DEFAULT_MEMORY_POOL=system \
+    MALLOC_MMAP_THRESHOLD_=65536 \
+    MALLOC_TRIM_THRESHOLD_=131072
+# Allocator settings, measured on v1dd in a memory-limited container:
+#   Every CAVE query result arrives as Arrow. pyarrow's default pool
+#   (mimalloc) kept ~80 MiB per fetched table and never returned it, so a
+#   pod grew by that much for each table it loaded even though the cached
+#   copy is a few MB. With the system allocator the same eight fetches grow
+#   the process by ~15 MiB. The two glibc thresholds make large buffers
+#   mmap-backed (returned to the OS on free) and trim the heap top eagerly;
+#   glibc otherwise raises both thresholds dynamically after the first big
+#   free, which is how freed query buffers end up stranded in the heap.
 
 EXPOSE 8000
 
