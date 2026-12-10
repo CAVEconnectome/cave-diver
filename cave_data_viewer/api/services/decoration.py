@@ -1188,6 +1188,12 @@ def snapshot_decorations(
       preserves the original ``fetched_at``.
     """
     from .cache_accessors import decoration_cache_key
+    from .decoration_tables import reject_disallowed_decoration_tables
+
+    # Backstop for the request-boundary check — see lookup_decorations.
+    reject_disallowed_decoration_tables(
+        ds, list(tables), client_factory=client_factory
+    )
 
     service = get_decoration_service()
     live = is_live(mat_version)
@@ -1341,6 +1347,14 @@ def lookup_decorations(
     :meth:`DecorationService.mint_ticket`.
     """
     from .cache_accessors import decoration_cache_key
+    from .decoration_tables import reject_disallowed_decoration_tables
+
+    # Backstop for the request-boundary check (see decoration_tables.py).
+    # Passing the client factory lets it warm the datastack-info cache, so
+    # the implicit synapse-table entry holds even on a pod's first request.
+    reject_disallowed_decoration_tables(
+        ds, decoration_tables, client_factory=client_factory
+    )
 
     # Captured before any cache read or background submit. Used only for
     # the ticket's `expired` deadline; readiness compares against the

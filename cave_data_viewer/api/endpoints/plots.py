@@ -17,6 +17,10 @@ from ..services.datastack_config import (
 from ..services.embeddings import FeatureTableQuery, source_for as feature_source_for
 from ..services.neuron import NeuronQuery
 from ..services.cell_filters import parse_cell_filters
+from ..services.decoration_tables import (
+    reject_disallowed_decoration_tables,
+    validate_decoration_tables,
+)
 from ..services.plots import load_plot_specs, resolve_plot
 from ..services.spatial import build_spatial_provider
 from ..services.timing import timer
@@ -56,7 +60,6 @@ def list_plot_specs():
 @datastack_view_required
 def make_plot(ds: str, spec_name: str):
     body = request.get_json(silent=True) or {}
-    decoration_tables = body.get("decoration_tables") or []
     column_override = body.get("column")
     # New multi-channel binding shape: {x?, y?, hue?, size?}. When present,
     # takes precedence over the legacy single `column` override; the resolver
@@ -109,6 +112,15 @@ def make_plot(ds: str, spec_name: str):
         check_live_allowed(ds, mat_version)
     except ValueError as exc:
         raise ApiError(422, "live_mode_disallowed", str(exc)) from exc
+
+    # Same shape/size/disallow/membership check as /connectivity, before
+    # any client is built. Tables a `?cells=` predicate names are attached
+    # implicitly by `resolve_plot`, so they are held to the disallow list
+    # here too (membership is left to the decoration query, as before).
+    decoration_tables = validate_decoration_tables(
+        ds, mat_version, body.get("decoration_tables")
+    )
+    reject_disallowed_decoration_tables(ds, [f.table for f in cell_filters])
 
     specs = load_plot_specs()
     spec = specs.get(spec_name)

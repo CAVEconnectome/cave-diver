@@ -46,6 +46,23 @@ root_id_lookup_alt_tables:
 #       column: size
 #       agg: median
 
+# ---- decoration disallow list -----------------------------------------
+# Tables / views that may never be attached as a decoration: a decoration
+# fetches the WHOLE table, and these are per-synapse (tens of millions of
+# rows). They stay browsable in the table browser. The datastack's own
+# synapse table is always disallowed automatically; it is listed here
+# anyway so the rule holds before CAVE's datastack info is cached.
+# A list, so an override directory's value replaces this one outright.
+decoration_disallow:
+  - synapses_v1dd                     # the synapse table itself
+  - synapse_target_predictions_ssa    # per-synapse predictions (~46 s to fetch)
+  - connections_with_nuclei           # synapse-joined view (hung 300 s)
+  # Synapse-aggregating views: fetched whole, each ran into the 300 s
+  # cold-fetch timeout and left the request undecorated.
+  - synapse_in_degree
+  - synapse_out_degree
+  - synapse_in_out_degree
+
 # ---- feature explorer -------------------------------------------------
 # Enable /explore for this datastack. The embedding catalog lives at
 # <CDV_FEATURE_TABLES_BASE_URI>/feature_tables/<datastack>/ — new

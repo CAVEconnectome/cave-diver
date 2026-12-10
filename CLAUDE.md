@@ -218,6 +218,21 @@ Services in `api/services/` are the orchestration layer: `neuron.py` builds the 
 
 `<config-root>/datastacks/<datastack>.yaml` overrides synapse columns, aggregation rules, position-column prefix, cell-id lookup tables/views, and the cache-namespace alias. Loaded via `services/datastack_config.py`, which searches the repo-root `config/datastacks/` (only when that `config/` exists *and* has a `datastacks/` subdir — in a wheel install the same relative path lands in `site-packages/`) and then `CDV_DATASTACK_CONFIG_DIR`. **Both are read and deep-merged**, later wins per key, nested mappings merge, lists replace — an override states only what it changes. `CDV_ALIGNED_VOLUME_CONFIG_DIR` works identically for `aligned_volumes/`. Both env vars name the leaf YAML directory, not the bundle root. `startup_config_report()` / `require_datastack_config(allow_empty)` report and enforce what discovery found (`CDV_ALLOW_EMPTY_CONFIG`, default false). Adding a new dataset means dropping a YAML in the datastacks directory.
 
+`decoration_disallow` (list of table/view names) blocks *attaching* those
+tables as decorations — a decoration fetches the whole table, and some
+(per-synapse tables, synapse-joined views) are far too large. The
+datastack's synapse table is always disallowed implicitly (name read from
+the datastack-info cache; request validation never adds a CAVE call).
+Enforced once in `services/decoration_tables.py`
+(`reject_disallowed_decoration_tables`): at every request boundary via
+`validate_decoration_tables`, and again at the three whole-table readers
+(`lookup_decorations`, `snapshot_decorations`,
+`get_decoration_table_snapshot`), which also catch implicit attaches
+from `?cells=` predicates and `<table>.<col>` explorer channels. Browsing
+the table stays allowed; `/tables` marks entries `decoratable`. A new
+path that fetches a whole decoration table must go through one of those
+readers or call the check itself.
+
 ### Caching strategy (`api/caches.py` + `services/swr.py`)
 
 - **One memory budget across every L1 cache** (`MemoryBudget` in

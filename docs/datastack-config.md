@@ -125,6 +125,7 @@ searched and the env var to set.
 | `cell_id_lookup` | `CellIdLookup?` | `null` | optional | Discriminated block (`kind: view\|table`, `name: <resource>`, `cell_id_column: <name>`) naming a CAVE resource that maps cell_id → root_id. Forward direction of the cell-id ↔ root_id lookup. |
 | `root_id_lookup_main_table` | `RootIdLookupTable?` (or bare string) | `null` | optional | Primary annotation table for the reverse direction (root_id → cell_id). Bare string accepted as shorthand for the default-column block. |
 | `root_id_lookup_alt_tables` | `[RootIdLookupAltTable]` (or `[string]`) | `[]` | optional | Additional annotation tables walked after the main table for the reverse lookup, typically for cells whose primary annotation has been split or merged out. Mix of bare strings and blocks is supported. |
+| `decoration_disallow` | `[string]` | `[]` | optional | Tables / views that may never be attached as a decoration (they are too large to fetch whole). Still browsable in the table browser. The datastack's synapse table is always disallowed without being listed. See [Decoration disallow list](#decoration_disallow--tables-too-large-to-decorate-with). |
 | `feature_explorer` | `FeatureExplorerConfig?` | `null` | optional | Enables /explore for this datastack. Block contains `enabled: bool` + optional `cell_id_source_table: string?`. The embedding catalog directory is computed from `CDV_FEATURE_TABLES_BASE_URI` + the datastack name — no per-datastack manifest URI to configure. |
 
 Nothing in this list is *required* — a strictly empty YAML is valid.
@@ -392,6 +393,44 @@ The SPA shows the input as long as *either* field is set. The reverse
 direction silently no-ops on a root_id with no annotation. You'd
 prefer this when a dataset's reverse-lookup table isn't yet
 materialized but the forward view is.
+
+---
+
+## `decoration_disallow` — tables too large to decorate with
+
+```yaml
+decoration_disallow:
+  - synapses_v1dd                     # the synapse table itself
+  - synapse_target_predictions_ssa    # per-synapse predictions
+  - connections_with_nuclei           # a synapse-joined view
+```
+
+Attaching a table as a *decoration* (the `/neuron` decoration picker, the
+table browser's attach row, explorer `?dec=`, a plot's or explorer's
+`?cells=` predicate on `<table>.<col>`, a saved recipe) makes the server
+fetch the **whole** table from CAVE and cache it. That is fine for a
+cell-type table and ruinous for a per-synapse one. CAVE has no cheap row
+count to decide this automatically, so the operator lists the offenders.
+Names may be tables or views.
+
+- **Implicit entry.** The datastack's own synapse table (from CAVE's
+  datastack info) is always disallowed without being listed. The request
+  check reads that name from the datastack-info cache only — it never
+  adds a CAVE round-trip — and the whole-table readers warm the cache if
+  it is cold, so the rule holds from a pod's first request. Listing the
+  synapse table anyway costs nothing and makes the rule hold with no
+  CAVE info at all.
+- **What is blocked.** Attaching only: such a request gets
+  `422 decoration_table_not_allowed` with `details.tables` naming the
+  offenders. Saving a personal recipe that would attach one is refused
+  the same way, and `cdv-check-config` fails a built-in recipe / example
+  in the same bundle that does.
+- **What still works.** Browsing the table (`/tables/<table>/rows`) and
+  listing it. `/datastacks/<ds>/tables` marks every entry with
+  `decoratable: true|false`; the SPA's decoration pickers hide the
+  `false` ones.
+- **Merging.** It is a list, so a deployment override's value *replaces*
+  the base list — restate every entry you want to keep; `[]` clears it.
 
 ---
 

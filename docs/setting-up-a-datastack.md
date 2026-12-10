@@ -105,6 +105,13 @@ That's enough to bring up `/neuron` for the datastack.
 cache_alias: my_other_datastack
 ```
 
+**Decoration disallow list.** Name tables / views too large to attach as decorations (a decoration fetches the whole table) — per-synapse tables, synapse-joined views. They stay browsable in the table browser; the datastack's synapse table is disallowed automatically. See [datastack-config.md](datastack-config.md#decoration_disallow--tables-too-large-to-decorate-with).
+
+```yaml
+decoration_disallow:
+  - synapse_target_predictions_ssa
+```
+
 **Synapse override.** Override one or more fields of the aligned-volume's synapse config. Field-by-field — anything you don't set inherits the aligned-volume default.
 
 ```yaml

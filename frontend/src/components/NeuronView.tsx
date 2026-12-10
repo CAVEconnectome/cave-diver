@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
+import { decorationNotAllowedTables, isDecoratable } from "../api/decorationTables";
 import { useCellIdLookupMutation, useConnectivity, useDatastackInfo, useTables } from "../api/queries";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { migrateStorageKey } from "../hooks/storageMigration";
@@ -9,6 +10,7 @@ import { isSelKey } from "../plots/urlState";
 import { useSessionRecipe } from "../tours/sessionRecipe";
 import { AnalyticsRail } from "./AnalyticsRail";
 import { Combobox } from "./Combobox";
+import { DecorationNotAllowedNotice } from "./DecorationNotAllowedNotice";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { IdentityStrip } from "./IdentityStrip";
 import { PartnersPane } from "./PartnersPane";
@@ -269,7 +271,7 @@ export function NeuronView() {
                 <Combobox
                   className="decoration-combobox"
                   value={tbl}
-                  options={(tables.data?.tables ?? []).map((t) => ({
+                  options={(tables.data?.tables ?? []).filter(isDecoratable).map((t) => ({
                     value: t.name,
                     label: t.name,
                     hint: t.kind === "view" ? "view" : undefined,
@@ -340,9 +342,16 @@ export function NeuronView() {
           </button>
         </div>
       )}
-      {connectivity.error && (
+      {connectivity.error && decorationNotAllowedTables(connectivity.error) !== null ? (
+        // A stale URL / recipe attached a table the datastack disallows.
+        <DecorationNotAllowedNotice
+          tables={decorationNotAllowedTables(connectivity.error) ?? []}
+          ds={ds}
+          mv={mv}
+        />
+      ) : connectivity.error ? (
         <p className="error">{(connectivity.error as Error).message}</p>
-      )}
+      ) : null}
 
       {!rootId && !cellLookup.isPending && <EmptyWorkbench ds={ds} mv={mv} />}
 

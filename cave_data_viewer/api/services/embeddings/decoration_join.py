@@ -76,6 +76,14 @@ def get_decoration_table_snapshot(
         get_decoration_service,
         unambiguous_rows,
     )
+    from ..decoration_tables import reject_disallowed_decoration_tables
+
+    # Every explorer decoration — explicit `?dec=` or auto-attached from a
+    # `<table>.<col>` channel / `?cells=` predicate — funnels through here,
+    # so this is where a disallowed table is stopped on those paths.
+    reject_disallowed_decoration_tables(
+        ds, [table], client_factory=client_factory
+    )
 
     service = get_decoration_service()
     live = is_live(mat_version)

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { isDecoratable } from "../../api/decorationTables";
 import { useTables } from "../../api/queries";
 import { Combobox } from "../Combobox";
 
@@ -25,14 +26,18 @@ interface Props {
  *
  * Tables that don't appear in CAVE for the current ds/mv get filtered
  * out of the picker silently — they'd 4xx anyway when the user tried
- * to color/filter by one.
+ * to color/filter by one. So do tables the server marks
+ * `decoratable: false` (too large to fetch whole); they stay browsable
+ * in the table browser.
+ *
+ * Shared by the explorer rail and the table browser's attach row.
  */
 export function DecorationPicker({ ds, matVersion, attached, onChange }: Props) {
   const tables = useTables(ds, matVersion);
   const [draftPick, setDraftPick] = useState<string>("");
 
   const options = (tables.data?.tables ?? [])
-    .filter((t) => !attached.includes(t.name))
+    .filter((t) => isDecoratable(t) && !attached.includes(t.name))
     .map((t) => ({
       value: t.name,
       label: t.name,

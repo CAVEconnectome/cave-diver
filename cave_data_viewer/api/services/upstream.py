@@ -220,6 +220,11 @@ def raise_upstream_or_502(
     the full text goes to the server log under that same id. Raw text is
     echoed to the client only under dev auth bypass.
     """
+    if isinstance(exc, ApiError):
+        # Already a structured, deliberate refusal raised below a broad
+        # `except Exception` (e.g. `decoration_table_not_allowed` from a
+        # whole-table reader) — re-wrapping it as a 502 would hide it.
+        raise exc
     classified = classify_upstream_error(exc)
     if classified is not None:
         raise classified from exc

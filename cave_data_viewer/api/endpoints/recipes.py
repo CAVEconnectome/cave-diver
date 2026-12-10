@@ -29,6 +29,7 @@ from ..services import recipes as recipes_svc
 from ..services.blob_store import BlobStoreError
 from ..services.upstream import raise_upstream_or_502
 from ..services.datastack_config import list_configured_datastacks
+from ..services.decoration_tables import reject_disallowed_decoration_tables
 
 bp = Blueprint("recipes", __name__, url_prefix="/me/recipes")
 
@@ -160,6 +161,12 @@ def put(ds: str, recipe_id: str):
 
     if not isinstance(parsed, dict):
         raise ApiError(400, "recipe_shape", "recipe body must be a YAML mapping")
+
+    # A recipe naming a table that can never be attached as a decoration
+    # on this datastack would save fine and then fail on every apply.
+    reject_disallowed_decoration_tables(
+        ds, recipes_svc.recipe_decoration_tables(parsed)
+    )
 
     try:
         stored = recipes_svc.put_recipe(store, user_id, ds, recipe_id, parsed)
