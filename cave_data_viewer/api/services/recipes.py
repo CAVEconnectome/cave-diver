@@ -36,10 +36,11 @@ hold ~10^5 cell_ids — see MAX_PUT_BYTES below. The defensive ceiling is
 generous (multi-MB) so the YAML upload + GCS storage layer is the
 backstop, and the per-(user, ds) count cap is the primary quota.
 
-Object layout: `<CDV_GCS_CACHE_PREFIX>userdata/<user_id>/<ds>/<id>.yaml`.
+Object layout: `gs://<CDV_GCS_USERDATA_BUCKET>/<CDV_GCS_USERDATA_PREFIX><user_id>/<ds>/<id>.yaml`.
 One file per recipe so two-tab saves don't race and DELETE is a single
-GCS call. The prefix lives outside the bucket's lifecycle-rule scope (see
-scripts/dev/setup_local_cache_bucket.sh) so user data is never aged out.
+GCS call. The bucket is separate from the cache bucket, so its lifecycle
+rules can never age user data out, and copying recipes between users or
+projects is a plain object copy.
 
 Versioning contract
 -------------------

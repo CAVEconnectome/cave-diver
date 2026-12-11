@@ -186,6 +186,11 @@ Add to your shell (or your project's .envrc):
 
   export CDV_GCS_CACHE_BUCKET=$BUCKET
   export CDV_GCS_CACHE_PREFIX=$PREFIX
+  # Personal recipes. A deployment gives these their own bucket; for local
+  # development the same bucket under a prefix the lifecycle rules above do
+  # not match is fine.
+  export CDV_GCS_USERDATA_BUCKET=$BUCKET
+  export CDV_GCS_USERDATA_PREFIX=${PREFIX}userdata/
   export CDV_GCS_CACHE_PROJECT=$PROJECT
 
 If you haven't yet:

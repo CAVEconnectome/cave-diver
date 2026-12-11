@@ -110,8 +110,10 @@ default; turn on by setting the bucket.
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `CDV_GCS_CACHE_BUCKET` | string (bucket name, no `gs://`) | unset | When set, enables the L2 cache, marker documents, and personal recipe storage. ADC supplies auth. |
+| `CDV_GCS_CACHE_BUCKET` | string (bucket name, no `gs://`) | unset | When set, enables the L2 cache and marker documents. ADC supplies auth. Holds nothing a user made; see `CDV_GCS_USERDATA_BUCKET`. |
 | `CDV_GCS_CACHE_PREFIX` | string | `cache/` | Object-name prefix inside the bucket. Use distinct prefixes (`cdv-prod/cache/`, `cdv-staging/cache/`) to share one bucket across environments. |
+| `CDV_GCS_USERDATA_BUCKET` | string (bucket name, no `gs://`) | unset | Bucket for per-user files (personal recipes), at `<prefix><user_id>/<datastack>/<id>.yaml`. Separate from the cache bucket on purpose: these are the only copy of something a user made, so they must not sit under the cache's delete-after-N-days lifecycle rules. Unset → personal recipes stay in the browser's localStorage. |
+| `CDV_GCS_USERDATA_PREFIX` | string | `userdata/` | Object-name prefix inside the userdata bucket. |
 | `CDV_GCS_CACHE_PROJECT` | string (GCP project ID) | unset | Billing/quota project for GCS calls. Needed when the runtime auth identity does not embed a project (e.g. end-user ADC from `gcloud auth application-default login`); service accounts and Workload Identity bindings carry a project natively and don't need this. |
 
 Standard Google-library env vars also apply when the L2 cache or a `gs://`

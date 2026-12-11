@@ -457,20 +457,24 @@ def build_info_store(app) -> DocumentObjectStore | None:
 
 
 def build_userdata_store(app) -> DocumentObjectStore | None:
-    """Build a store rooted at `<prefix>userdata/` for per-user JSON/YAML
-    state (currently: personal recipes — see services/recipes.py).
+    """Build the store for per-user JSON/YAML state (currently: personal
+    recipes — see services/recipes.py).
 
-    Sibling of `info/` and the `cache/<retention>/` trees; explicitly OUTSIDE
-    the lifecycle-rule scope. The bucket setup script's lifecycle rules use
-    exact `matchesPrefix` for `cache/default/` and `cache/longlived/`, so
-    `userdata/` is exempt — but a future operator widening those prefixes
-    would silently delete user recipes. See scripts/dev/setup_local_cache_bucket.sh
-    for the warning. Returns None when GCS is not configured."""
-    bucket = app.config.get("GCS_CACHE_BUCKET")
+    It has its own bucket (`CDV_GCS_USERDATA_BUCKET`) rather than a prefix
+    inside the cache bucket. The cache bucket is disposable and carries
+    delete-after-N-days lifecycle rules; these objects are the only copy of
+    something a user made, so they must not share its lifecycle, its
+    soft-delete setting or its "safe to wipe" reputation. A separate bucket
+    also makes the data portable: copying one user's or one project's
+    recipes elsewhere is a plain object copy.
+
+    Returns None when no userdata bucket is configured, whether or not the
+    cache bucket is."""
+    bucket = app.config.get("GCS_USERDATA_BUCKET")
     if not bucket:
         return None
-    prefix = app.config.get("GCS_CACHE_PREFIX") or "cache/"
-    if not prefix.endswith("/"):
+    prefix = app.config.get("GCS_USERDATA_PREFIX") or ""
+    if prefix and not prefix.endswith("/"):
         prefix = prefix + "/"
     project = app.config.get("GCS_CACHE_PROJECT")
-    return DocumentObjectStore(bucket, prefix=f"{prefix}userdata/", project=project)
+    return DocumentObjectStore(bucket, prefix=prefix, project=project)

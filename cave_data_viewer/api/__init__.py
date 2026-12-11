@@ -117,6 +117,7 @@ def _report_startup_config(app: Flask) -> None:
     with app.app_context():
         report = startup_config_report()
         bucket = app.config.get("GCS_CACHE_BUCKET")
+        userdata_bucket = app.config.get("GCS_USERDATA_BUCKET")
         _STARTUP_LOG.info(
             "startup_summary",
             extra={
@@ -125,6 +126,12 @@ def _report_startup_config(app: Flask) -> None:
                 "l2_cache": (
                     f"gs://{bucket}/{app.config.get('GCS_CACHE_PREFIX') or ''}"
                     if bucket
+                    else "disabled"
+                ),
+                "userdata_store": (
+                    f"gs://{userdata_bucket}/"
+                    f"{app.config.get('GCS_USERDATA_PREFIX') or ''}"
+                    if userdata_bucket
                     else "disabled"
                 ),
                 "dev_auth_bypass": is_dev_bypass(),
@@ -207,9 +214,9 @@ def _init_cold_fetch_pool(app: Flask) -> None:
 
 
 def _init_userdata_store(app: Flask) -> None:
-    """Per-user JSON/YAML store (currently personal recipes). Sibling of the
-    cache stores; lives at `<CDV_GCS_CACHE_PREFIX>userdata/`. None when GCS
-    isn't configured — the recipes endpoints surface that as
+    """Per-user JSON/YAML store (currently personal recipes), in its own
+    bucket (`CDV_GCS_USERDATA_BUCKET`), separate from the cache. None when
+    that bucket isn't configured — the recipes endpoints surface that as
     `{enabled: false, reason: "no_bucket"}` so the SPA falls back to a
     localStorage-only mode without UX friction."""
     app.extensions["dcv_userdata_store"] = build_userdata_store(app)

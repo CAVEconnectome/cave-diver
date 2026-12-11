@@ -409,8 +409,38 @@ def test_build_userdata_store_is_a_strict_document_store():
     from cave_data_viewer.api.services.object_store import build_userdata_store
 
     class App:
-        config = {"GCS_CACHE_BUCKET": "b", "GCS_CACHE_PREFIX": "cache/"}
+        config = {
+            "GCS_CACHE_BUCKET": "cache-bucket",
+            "GCS_CACHE_PREFIX": "cache/",
+            "GCS_USERDATA_BUCKET": "userdata-bucket",
+            "GCS_USERDATA_PREFIX": "userdata/",
+        }
 
     userdata = build_userdata_store(App())
     assert isinstance(userdata, DocumentObjectStore)
-    assert userdata._prefix == "cache/userdata/"
+    assert userdata._bucket_name == "userdata-bucket"
+    assert userdata._prefix == "userdata/"
+
+
+def test_userdata_store_is_never_placed_in_the_cache_bucket():
+    """A configured cache bucket alone gives no userdata store: user files
+    must not land under the cache's lifecycle rules by default."""
+    from cave_data_viewer.api.services.object_store import build_userdata_store
+
+    class App:
+        config = {"GCS_CACHE_BUCKET": "cache-bucket", "GCS_CACHE_PREFIX": "cache/"}
+
+    assert build_userdata_store(App()) is None
+
+
+def test_userdata_prefix_is_normalised_and_may_be_empty():
+    from cave_data_viewer.api.services.object_store import build_userdata_store
+
+    class NoSlash:
+        config = {"GCS_USERDATA_BUCKET": "u", "GCS_USERDATA_PREFIX": "team-a"}
+
+    class Empty:
+        config = {"GCS_USERDATA_BUCKET": "u", "GCS_USERDATA_PREFIX": ""}
+
+    assert build_userdata_store(NoSlash())._prefix == "team-a/"
+    assert build_userdata_store(Empty())._prefix == ""
